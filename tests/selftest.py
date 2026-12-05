@@ -140,6 +140,190 @@ class ToolTest(unittest.TestCase):
         self.assertIn("1\tone", out)
         self.assertIn("2\ttwo", out)
 
+    def test_write_file_refuses_same_size_external_change_and_reread_recovers(self):
+        path = self.root / "conflict.txt"
+        path.write_text("base", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "conflict.txt"})
+        path.write_text("user", encoding="utf-8")
+
+        checkpoint_count = len(self.ctx.checkpoints)
+        refused = la.run_tool(self.ctx, "write_file", {
+            "path": "conflict.txt", "content": "agent",
+        })
+        self.assertIn("changed on disk", refused)
+        self.assertIn("re-read", refused)
+        self.assertEqual(path.read_text(encoding="utf-8"), "user")
+        self.assertEqual(len(self.ctx.checkpoints), checkpoint_count)
+
+        la.run_tool(self.ctx, "read_file", {"path": "conflict.txt"})
+        written = la.run_tool(self.ctx, "write_file", {
+            "path": "conflict.txt", "content": "first",
+        })
+        self.assertTrue(written.startswith("wrote "))
+        second = la.run_tool(self.ctx, "write_file", {
+            "path": "conflict.txt", "content": "second",
+        })
+        self.assertTrue(second.startswith("wrote "))
+        self.assertEqual(path.read_text(encoding="utf-8"), "second")
+
+    def test_edit_file_refuses_external_change_without_checkpoint(self):
+        path = self.root / "edit-conflict.txt"
+        path.write_text("old|tail", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "edit-conflict.txt"})
+        path.write_text("old|user", encoding="utf-8")
+
+        checkpoint_count = len(self.ctx.checkpoints)
+        refused = la.run_tool(self.ctx, "edit_file", {
+            "path": "edit-conflict.txt", "old_text": "old", "new_text": "new",
+        })
+        self.assertIn("changed on disk", refused)
+        self.assertEqual(path.read_text(encoding="utf-8"), "old|user")
+        self.assertEqual(len(self.ctx.checkpoints), checkpoint_count)
+
+        la.run_tool(self.ctx, "read_file", {"path": "edit-conflict.txt"})
+        path.write_text("external", encoding="utf-8")
+        stale_without_match = la.run_tool(self.ctx, "edit_file", {
+            "path": "edit-conflict.txt", "old_text": "old", "new_text": "new",
+        })
+        self.assertIn("changed on disk", stale_without_match)
+        self.assertEqual(path.read_text(encoding="utf-8"), "external")
+        self.assertEqual(len(self.ctx.checkpoints), checkpoint_count)
+
+    def test_force_overrides_stale_write_and_edit_checks(self):
+        path = self.root / "force.txt"
+        path.write_text("initial", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "force.txt"})
+        path.write_text("external", encoding="utf-8")
+        written = la.run_tool(self.ctx, "write_file", {
+            "path": "force.txt", "content": "forced", "force": True,
+        })
+        self.assertTrue(written.startswith("wrote "))
+        self.assertEqual(path.read_text(encoding="utf-8"), "forced")
+
+        la.run_tool(self.ctx, "read_file", {"path": "force.txt"})
+        path.write_text("external", encoding="utf-8")
+        edited = la.run_tool(self.ctx, "edit_file", {
+            "path": "force.txt", "old_text": "external", "new_text": "edited",
+            "force": True,
+        })
+        self.assertEqual(edited, "edited force.txt")
+        self.assertEqual(path.read_text(encoding="utf-8"), "edited")
+
+        specs = {spec["name"]: spec for spec in la.TOOL_SPECS}
+        for name in ("write_file", "edit_file"):
+            self.assertEqual(specs[name]["properties"]["force"]["type"], "boolean")
+            self.assertNotIn("force", specs[name]["required"])
+
+    def test_new_file_creation_and_context_versions_are_isolated(self):
+        path = self.root / "shared.txt"
+        path.write_text("base", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "shared.txt"})
+
+        other = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        created = la.run_tool(other, "write_file", {
+            "path": "new.txt", "content": "new",
+        })
+        self.assertTrue(created.startswith("wrote "))
+        other_write = la.run_tool(other, "write_file", {
+            "path": "shared.txt", "content": "other context",
+        })
+        self.assertTrue(other_write.startswith("wrote "))
+
+        stale = la.run_tool(self.ctx, "write_file", {
+            "path": "shared.txt", "content": "first context",
+        })
+        self.assertIn("changed on disk", stale)
+        self.assertEqual(path.read_text(encoding="utf-8"), "other context")
+
+    def test_canonical_paths_share_versions_and_deleted_file_conflicts(self):
+        path = self.root / "canonical.txt"
+        path.write_text("base", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "nested/../canonical.txt"})
+        path.write_text("user", encoding="utf-8")
+        alias_write = la.run_tool(self.ctx, "write_file", {
+            "path": "canonical.txt", "content": "agent",
+        })
+        self.assertIn("changed on disk", alias_write)
+        self.assertEqual(path.read_text(encoding="utf-8"), "user")
+
+        la.run_tool(self.ctx, "read_file", {"path": "canonical.txt"})
+        replacement = self.root / "replacement.txt"
+        replacement.write_text("swap", encoding="utf-8")
+        replacement.replace(path)
+        replaced = la.run_tool(self.ctx, "write_file", {
+            "path": "canonical.txt", "content": "agent",
+        })
+        self.assertIn("changed on disk", replaced)
+        self.assertEqual(path.read_text(encoding="utf-8"), "swap")
+
+        la.run_tool(self.ctx, "read_file", {"path": "canonical.txt"})
+        path.unlink()
+        checkpoint_count = len(self.ctx.checkpoints)
+        deleted = la.run_tool(self.ctx, "write_file", {
+            "path": "canonical.txt", "content": "not recreated",
+        })
+        self.assertIn("deleted or replaced since it was read", deleted)
+        self.assertFalse(path.exists())
+        self.assertEqual(len(self.ctx.checkpoints), checkpoint_count)
+        forced = la.run_tool(self.ctx, "write_file", {
+            "path": "canonical.txt", "content": "recreated", "force": True,
+        })
+        self.assertTrue(forced.startswith("wrote "))
+        self.assertEqual(path.read_text(encoding="utf-8"), "recreated")
+
+    def test_edit_file_reports_deletion_after_read(self):
+        path = self.root / "deleted.txt"
+        path.write_text("old", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "deleted.txt"})
+        path.unlink()
+        checkpoint_count = len(self.ctx.checkpoints)
+        result = la.run_tool(self.ctx, "edit_file", {
+            "path": "deleted.txt", "old_text": "old", "new_text": "new",
+        })
+        self.assertIn("deleted or replaced since it was read", result)
+        self.assertFalse(path.exists())
+        self.assertEqual(len(self.ctx.checkpoints), checkpoint_count)
+
+    def test_sequential_edits_and_undo_refresh_file_version(self):
+        path = self.root / "undo-version.txt"
+        path.write_text("one", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "undo-version.txt"})
+        first = la.run_tool(self.ctx, "edit_file", {
+            "path": "undo-version.txt", "old_text": "one", "new_text": "two",
+        })
+        second = la.run_tool(self.ctx, "edit_file", {
+            "path": "undo-version.txt", "old_text": "two", "new_text": "three",
+        })
+        self.assertEqual(first, "edited undo-version.txt")
+        self.assertEqual(second, "edited undo-version.txt")
+        self.assertEqual(path.read_text(encoding="utf-8"), "three")
+
+        self.assertIn("restored", self.ctx.undo_last())
+        self.assertEqual(path.read_text(encoding="utf-8"), "two")
+        after_undo = la.run_tool(self.ctx, "write_file", {
+            "path": "undo-version.txt", "content": "four",
+        })
+        self.assertTrue(after_undo.startswith("wrote "))
+        self.assertEqual(path.read_text(encoding="utf-8"), "four")
+
+    def test_undo_restored_version_does_not_allow_later_external_change(self):
+        path = self.root / "undo-stale.txt"
+        path.write_text("base", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "undo-stale.txt"})
+        la.run_tool(self.ctx, "write_file", {
+            "path": "undo-stale.txt", "content": "agent",
+        })
+        path.write_text("external", encoding="utf-8")
+
+        self.assertIn("restored", self.ctx.undo_last())
+        self.assertEqual(path.read_text(encoding="utf-8"), "base")
+        path.write_text("agent", encoding="utf-8")
+        refused = la.run_tool(self.ctx, "write_file", {
+            "path": "undo-stale.txt", "content": "overwrite",
+        })
+        self.assertIn("changed on disk", refused)
+        self.assertEqual(path.read_text(encoding="utf-8"), "agent")
+
     def test_edit_requires_unique_match(self):
         la.run_tool(self.ctx, "write_file", {"path": "x.py", "content": "dup\ndup\n"})
         result = la.run_tool(self.ctx, "edit_file",
@@ -296,6 +480,10 @@ class TestV03Features(unittest.TestCase):
         self.assertEqual((Path(self.tmp) / "a.txt").read_text(encoding="utf-8"), "v1")
         self.ctx.undo_last()
         self.assertFalse((Path(self.tmp) / "a.txt").exists())
+        recreated = la.run_tool(self.ctx, "write_file", {
+            "path": "a.txt", "content": "v3",
+        })
+        self.assertTrue(recreated.startswith("wrote "))
 
     def test_todo_write(self):
         out = la.run_tool(self.ctx, "todo_write",

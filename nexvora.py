@@ -34,6 +34,7 @@ Scanner: https://github.com/loophalt/loophalt
 """
 
 import argparse
+import hashlib
 import json
 from datetime import datetime, timedelta
 import os
@@ -94,6 +95,7 @@ TOOL_SPECS = [
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
             "content": {"type": "string", "description": "Full file content"},
+            "force": {"type": "boolean", "description": "Overwrite even if the file changed since it was read"},
         },
         "required": ["path", "content"],
     },
@@ -104,6 +106,7 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "Path relative to the project root"},
             "old_text": {"type": "string", "description": "Exact text to replace"},
             "new_text": {"type": "string", "description": "Replacement text"},
+            "force": {"type": "boolean", "description": "Edit even if the file changed since it was read"},
         },
         "required": ["path", "old_text", "new_text"],
     },
@@ -318,17 +321,20 @@ class Context:
         self.allow_shell = list(allow_shell or [])
         self.hooks = dict(hooks or {})
         self.checkpoints = []  # [(path, old_content_or_None)] — /undo stack
+        self.file_versions = {}
         self.todos = []
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
 
-    def checkpoint(self, path):
+    def checkpoint(self, path, old_content=None, captured=False):
         """Snapshot a file's current state before it is changed (for /undo)."""
         p = Path(path)
-        try:
-            old = p.read_text(encoding="utf-8") if p.is_file() else None
-        except OSError:
-            old = None
+        old = old_content
+        if not captured:
+            try:
+                old = p.read_text(encoding="utf-8") if p.is_file() else None
+            except OSError:
+                old = None
         self.checkpoints.append((str(p), old))
         if len(self.checkpoints) > 100:
             self.checkpoints = self.checkpoints[-100:]
@@ -338,14 +344,19 @@ class Context:
             return "nothing to undo"
         path, old = self.checkpoints.pop()
         p = Path(path)
+        key = _file_key(p)
         if old is None:
             try:
                 p.unlink()
             except OSError:
-                pass
+                if p.exists():
+                    raise
+            self.file_versions.pop(key, None)
             return "undid creation of %s (file removed)" % path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(old, encoding="utf-8")
+        self.file_versions[key] = ("unverified",)
+        self.file_versions[key] = _file_fingerprint(p)
         return "restored %s to its previous content" % path
 
 
@@ -356,10 +367,70 @@ def _resolve(ctx, path):
     return p
 
 
+def _file_key(p):
+    return os.path.normcase(str(Path(p).resolve()))
+
+
 def _truncate(text, limit=MAX_TOOL_RESULT):
     if len(text) <= limit:
         return text
     return text[:limit] + "\n... [truncated %d chars]" % (len(text) - limit)
+
+
+def _stat_version(stat):
+    return (
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000)),
+        getattr(stat, "st_ctime_ns", int(stat.st_ctime * 1_000_000_000)),
+    )
+
+
+def _version_from_read(stat, raw):
+    return _stat_version(stat) + (hashlib.sha256(raw).hexdigest(),)
+
+
+def _file_fingerprint(p):
+    before = p.stat()
+    digest = hashlib.sha256()
+    with p.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    after = p.stat()
+    if _stat_version(before) != _stat_version(after):
+        raise ToolError("file changed while checking its version; re-read it before retrying")
+    return _stat_version(after) + (digest.hexdigest(),)
+
+
+def _ensure_file_version(ctx, p, force):
+    """Hash checks reduce stale writes, but cannot make the following write atomic."""
+    key = _file_key(p)
+    expected = ctx.file_versions.get(key)
+    if force or expected is None:
+        return
+    if not p.is_file():
+        raise ToolError(
+            "%s was deleted or replaced since it was read; re-read it before retrying or pass force=true"
+            % p
+        )
+    try:
+        current = _file_fingerprint(p)
+    except FileNotFoundError:
+        raise ToolError(
+            "%s was deleted since it was read; re-read it before retrying or pass force=true"
+            % p
+        )
+    except OSError as e:
+        raise ToolError("cannot verify %s before writing: %s" % (p, e))
+    if current != expected:
+        raise ToolError(
+            "%s changed on disk since it was read; re-read it before retrying or pass force=true"
+            % p
+        )
 
 
 def tool_read_file(ctx, path, start_line=None, end_line=None):
@@ -367,10 +438,13 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     if not p.is_file():
         raise ToolError("no such file: %s" % path)
     try:
+        stat = p.stat()
         raw = p.read_bytes()
     except OSError as e:
         raise ToolError("cannot read %s: %s" % (path, e))
+    version = _version_from_read(stat, raw)
     if b"\x00" in raw[:8192]:
+        ctx.file_versions[_file_key(p)] = version
         return ("%s looks like a binary file (%d bytes) — not read as text. "
                 "Use run_shell (e.g. `file`, `xxd | head`) if you really need to inspect it."
                 % (path, len(raw)))
@@ -380,29 +454,43 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     if end - start + 1 > MAX_READ_LINES:
         end = start + MAX_READ_LINES - 1
     out = "\n".join("%d\t%s" % (i, lines[i - 1]) for i in range(start, end + 1))
+    ctx.file_versions[_file_key(p)] = version
     return _truncate(out) or "(empty file)"
 
 
-def tool_write_file(ctx, path, content):
+def tool_write_file(ctx, path, content, force=False):
     p = _resolve(ctx, path)
-    ctx.checkpoint(p)
+    try:
+        old_content = p.read_text(encoding="utf-8") if p.is_file() else None
+    except OSError:
+        old_content = None
+    _ensure_file_version(ctx, p, force)
+    ctx.checkpoint(p, old_content=old_content, captured=True)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
+    ctx.file_versions[_file_key(p)] = _file_fingerprint(p)
     return "wrote %s (%d bytes)" % (path, len(content.encode("utf-8")))
 
 
-def tool_edit_file(ctx, path, old_text, new_text):
+def tool_edit_file(ctx, path, old_text, new_text, force=False):
     p = _resolve(ctx, path)
     if not p.is_file():
+        if not force and _file_key(p) in ctx.file_versions:
+            raise ToolError(
+                "%s was deleted or replaced since it was read; re-read it before retrying or pass force=true"
+                % p
+            )
         raise ToolError("no such file: %s" % path)
     text = p.read_text(encoding="utf-8", errors="replace")
+    _ensure_file_version(ctx, p, force)
     count = text.count(old_text)
     if count == 0:
         raise ToolError("old_text not found in %s" % path)
     if count > 1:
         raise ToolError("old_text appears %d times in %s — include more context to make it unique" % (count, path))
-    ctx.checkpoint(p)
+    ctx.checkpoint(p, old_content=text, captured=True)
     p.write_text(text.replace(old_text, new_text), encoding="utf-8")
+    ctx.file_versions[_file_key(p)] = _file_fingerprint(p)
     return "edited %s" % path
 
 
