@@ -813,6 +813,95 @@ class TestV03Features(unittest.TestCase):
                 os.environ.pop("HOME", None)
 
 
+class TestRepoMap(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+        (self.root / "core.py").write_text(
+            "class Core:\n    pass\n\n\ndef helper():\n    pass\n\n\n"
+            "async def fetch():\n    pass\n", encoding="utf-8")
+        (self.root / "user1.py").write_text("import core\n", encoding="utf-8")
+        (self.root / "user2.py").write_text(
+            "from core import helper\n", encoding="utf-8")
+        (self.root / "lonely.py").write_text("def alone():\n    pass\n",
+                                             encoding="utf-8")
+        (self.root / "README.md").write_text("# Demo\n", encoding="utf-8")
+        sub = self.root / "pkg"
+        sub.mkdir()
+        (sub / "util.py").write_text("def util_fn():\n    pass\n",
+                                     encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_registered_in_specs_and_funcs(self):
+        self.assertIn("repo_map", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("repo_map", names)
+
+    def test_symbols_and_plain_files(self):
+        out = la.run_tool(self.ctx, "repo_map", {})
+        self.assertIn("core.py: class Core, def helper, def fetch", out)
+        self.assertIn("lonely.py: def alone", out)
+        self.assertIn("pkg/util.py: def util_fn", out)
+        self.assertIn("README.md", out)
+        self.assertNotIn("README.md:", out)
+
+    def test_skips_noise_dirs(self):
+        for d, f in ((".git", "ignored.py"), ("node_modules", "x.js"),
+                     ("__pycache__", "y.py")):
+            p = self.root / d
+            p.mkdir(exist_ok=True)
+            (p / f).write_text("def nope():\n    pass\n", encoding="utf-8")
+        out = la.run_tool(self.ctx, "repo_map", {})
+        self.assertNotIn("ignored.py", out)
+        self.assertNotIn("x.js", out)
+        self.assertNotIn("y.py", out)
+
+    def test_most_referenced_first(self):
+        out = la.run_tool(self.ctx, "repo_map", {})
+        self.assertLess(out.index("core.py"), out.index("lonely.py"))
+        self.assertLess(out.index("core.py"), out.index("user1.py"))
+
+    def test_budget_truncates(self):
+        for i in range(30):
+            (self.root / ("f%02d.py" % i)).write_text(
+                "def fn_%d():\n    pass\n" % i, encoding="utf-8")
+        out = la.run_tool(self.ctx, "repo_map", {"max_chars": 200})
+        self.assertLessEqual(len(out), 200)
+        self.assertIn("repo_map truncated", out)
+
+    def test_bad_max_chars_rejected(self):
+        for bad in (0, -1, "big"):
+            out = la.run_tool(self.ctx, "repo_map", {"max_chars": bad})
+            self.assertIn("error: max_chars must be a positive integer", out)
+
+    def test_path_escape_and_not_a_directory(self):
+        out = la.run_tool(self.ctx, "repo_map", {"path": "../secret"})
+        self.assertIn("escapes the project root", out)
+        out = la.run_tool(self.ctx, "repo_map", {"path": "core.py"})
+        self.assertIn("not a directory", out)
+
+    def test_unparsable_python_still_listed(self):
+        (self.root / "broken.py").write_text("def broken(:\n",
+                                             encoding="utf-8")
+        out = la.run_tool(self.ctx, "repo_map", {})
+        self.assertIn("broken.py", out)
+        self.assertNotIn("broken.py:", out)
+
+    def test_empty_dir_and_plan_mode_allowed(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        out = la.run_tool(self.ctx, "repo_map", {"path": "empty"})
+        self.assertEqual(out, "(no files)")
+        self.ctx.plan_mode = True
+        out = la.run_tool(self.ctx, "repo_map", {})
+        self.assertIn("core.py", out)
+        self.assertNotIn("plan mode is ON", out)
+
+
 class _StubProvider:
     """Minimal provider stub for compaction tests."""
     name = "stub"
