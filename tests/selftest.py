@@ -858,7 +858,9 @@ class TestRepoMap(unittest.TestCase):
         out = la.run_tool(self.ctx, "repo_map", {})
         self.assertNotIn("ignored.py", out)
         self.assertNotIn("x.js", out)
-        self.assertNotIn("y.py", out)
+        self.assertNotIn("__pycache__", out)
+        self.assertFalse(any("/y.py" in line or line.startswith("y.py")
+                             for line in out.splitlines()))
 
     def test_most_referenced_first(self):
         out = la.run_tool(self.ctx, "repo_map", {})
