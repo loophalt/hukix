@@ -34,6 +34,7 @@ Scanner: https://github.com/loophalt/loophalt
 """
 
 import argparse
+import ast
 import codecs
 import difflib
 import json
@@ -156,6 +157,15 @@ TOOL_SPECS = [
         "description": "List the files in a project directory (recursive, skipping .git, node_modules, __pycache__ and other noise). Defaults to the project root.",
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root"},
+        },
+        "required": [],
+    },
+    {
+        "name": "repo_map",
+        "description": "Token-budgeted map of the project: every file (skipping .git, node_modules and other noise), with top-level classes/functions for Python files, most-imported files first. Use once to orient in a large repo instead of listing and reading file by file.",
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root"},
+            "max_chars": {"type": "integer", "description": "Output budget in characters (default 12000)"},
         },
         "required": [],
     },
@@ -763,6 +773,123 @@ def tool_list_files(ctx, path="."):
                 out.append("... [listing capped at 500 files]")
                 return "\n".join(out)
     return "\n".join(out) or "(no files)"
+
+
+def _python_top_level_symbols(text):
+    """Top-level class/function names of a Python source text, in order."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    symbols = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            symbols.append("class %s" % node.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            symbols.append("def %s" % node.name)
+    return symbols
+
+
+def _python_imported_stems(text):
+    """Module stems imported by a Python source text (repo_map ranking).
+
+    The last dotted component is the stem, so `import pkg.core` and
+    `from pkg.core import X` both reference `core`.
+    """
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set()
+    stems = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                stems.add(alias.name.split(".")[-1])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                stems.add(node.module.split(".")[-1])
+            elif node.level:
+                # `from . import core` — the names are submodules.
+                for alias in node.names:
+                    stems.add(alias.name.split(".")[-1])
+    return stems
+
+
+def tool_repo_map(ctx, path=".", max_chars=None):
+    """Token-budgeted project map: files plus Python top-level symbols.
+
+    Walks like list_files (same noise dirs skipped, same project-root
+    confinement), extracts top-level classes/functions from Python
+    files with ast, and ranks files by how many Python files import
+    them (most-referenced first, path order breaks ties). Output is
+    capped at max_chars characters (default 12000, at most
+    MAX_TOOL_RESULT); whole lines drop from the tail when the budget
+    runs out, with a truncation note.
+    """
+    if max_chars is None:
+        budget = 12000
+    elif isinstance(max_chars, bool) or not isinstance(max_chars, int) \
+            or max_chars <= 0:
+        raise ToolError("max_chars must be a positive integer")
+    else:
+        budget = min(max_chars, MAX_TOOL_RESULT)
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+    files = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            files.append((p.relative_to(ctx.root).as_posix(), p))
+    if not files:
+        return "(no files)"
+    ref_counts = {}
+    py_texts = {}
+    for rel, p in files:
+        if p.suffix != ".py":
+            continue
+        try:
+            if p.stat().st_size > 1024 * 1024:
+                continue
+            text = p.read_text(encoding="utf-8", errors="strict")
+        except (OSError, UnicodeDecodeError):
+            continue
+        py_texts[rel] = text
+        for stem in _python_imported_stems(text):
+            ref_counts[stem] = ref_counts.get(stem, 0) + 1
+
+    def _rank(item):
+        rel, p = item
+        return (-ref_counts.get(p.stem, 0), rel)
+
+    lines = []
+    for rel, p in sorted(files, key=_rank):
+        symbols = _python_top_level_symbols(py_texts[rel]) \
+            if rel in py_texts else []
+        lines.append("%s: %s" % (rel, ", ".join(symbols)) if symbols else rel)
+    out = []
+    used = 0
+    for line in lines:
+        need = len(line) + (1 if out else 0)
+        if used + need > budget:
+            break
+        out.append(line)
+        used += need
+    if len(out) < len(lines):
+        while out:
+            note = "... [repo_map truncated: %d of %d files shown]" \
+                % (len(out), len(lines))
+            if used + 1 + len(note) <= budget:
+                break
+            last = out.pop()
+            used = used - len(last) - 1 if out else 0
+        if out:
+            out.append(note)
+        else:
+            note = "... [repo_map truncated: 0 of %d files shown]" % len(lines)
+            return note[:budget]
+    return "\n".join(out)
 
 
 def tool_grep(ctx, pattern, path="."):
@@ -1890,6 +2017,7 @@ TOOL_FUNCS = {
     "delete_file": tool_delete_file,
     "move_file": tool_move_file,
     "list_files": tool_list_files,
+    "repo_map": tool_repo_map,
     "grep": tool_grep,
     "run_shell": tool_run_shell,
     "scaffold_project": tool_scaffold_project,
