@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- New tool: `spawn_agents` (fixes #60). Runs several independent
+  sub-tasks concurrently — one fresh sub-agent per task, each with its
+  own isolated context (own messages, todos and checkpoint stack),
+  with a configurable concurrency cap (`max_concurrent`, default 3,
+  max 5) and at most 8 tasks per call. Results come back as one
+  aggregated block labelled per task, in task order; a child whose
+  turn fails reports its error in its own slot without failing the
+  others. The single-child `spawn_agent` now shares the same child
+  runner, so behaviour is identical either way. 4 new selftests.
 - New tool: `read_many_files` (fixes #24). Reads several files — each
   optionally a line range — in one call, so exploring a feature spread
   over many files no longer burns one step of the turn budget per file.

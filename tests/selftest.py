@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -50,6 +51,35 @@ class ScriptedProvider:
 
 def call(cid, name, args):
     return {"id": cid, "name": name, "args": args}
+
+
+class TaskKeyedProvider:
+    """Scripted provider for parallel children: each child gets its own
+    script, keyed by a marker string in its task text, so concurrent
+    children never race over one shared script. Thread-safe; a marker
+    listed in `fail` makes chat() raise instead of answering."""
+
+    name = "mock-keyed"
+
+    def __init__(self, scripts, fail=()):
+        self.scripts = {k: list(v) for k, v in scripts.items()}
+        self.fail = set(fail)
+        self.lock = threading.Lock()
+        self.calls = 0
+
+    def chat(self, system, messages):
+        with self.lock:
+            self.calls += 1
+        text = " ".join(m.get("content", "") for m in messages
+                        if isinstance(m.get("content"), str))
+        for marker in self.fail:
+            if marker in text:
+                raise RuntimeError("kaboom for %s" % marker)
+        with self.lock:
+            for marker, script in self.scripts.items():
+                if marker in text and script:
+                    return script.pop(0)
+        return {"text": "(no script for this task)", "tool_calls": []}
 
 
 FAKE_SCANNER = '''#!/usr/bin/env python3
@@ -1643,6 +1673,86 @@ class TestSubAgents(unittest.TestCase):
     def test_no_provider_is_clean_error(self):
         out = la.tool_spawn_agent(self.ctx, "anything")
         self.assertIn("no provider", out)
+
+    def test_spawn_agents_aggregates_three_children(self):
+        # three scripted children, one failing — aggregation and
+        # isolation, per issue #60's "done when"
+        provider = TaskKeyedProvider({
+            "alpha": [{"text": "alpha found 2 files.", "tool_calls": []}],
+            "beta": [{"text": "beta found 0 files.", "tool_calls": []}],
+            "gamma": [{"text": "gamma found 1 file.", "tool_calls": []}],
+        })
+        self.ctx.provider = provider
+        out = la.run_tool(self.ctx, "spawn_agents",
+                          {"tasks": ["alpha task", "beta task", "gamma task"],
+                           "max_concurrent": 3})
+        self.assertEqual(provider.calls, 3)
+        # one labelled block per task, in task order
+        self.assertLess(out.index("## 1. alpha task"),
+                        out.index("## 2. beta task"))
+        self.assertLess(out.index("## 2. beta task"),
+                        out.index("## 3. gamma task"))
+        self.assertIn("alpha found 2 files.", out)
+        self.assertIn("beta found 0 files.", out)
+        self.assertIn("gamma found 1 file.", out)
+        self.assertIn("[spawn_agents: 3 task(s)]", out)
+
+    def test_spawn_agents_failing_child_does_not_fail_others(self):
+        provider = TaskKeyedProvider({
+            "alpha": [{"text": "alpha done.", "tool_calls": []}],
+            "gamma": [{"text": "gamma done.", "tool_calls": []}],
+        }, fail={"beta"})
+        self.ctx.provider = provider
+        out = la.run_tool(self.ctx, "spawn_agents",
+                          {"tasks": ["alpha task", "beta task", "gamma task"]})
+        self.assertEqual(provider.calls, 3)
+        self.assertIn("alpha done.", out)
+        self.assertIn("gamma done.", out)
+        self.assertIn("error: sub-agent 2 failed", out)
+        self.assertIn("kaboom for beta", out)
+        self.assertFalse(out.startswith("error:"))  # the batch succeeded
+
+    def test_spawn_agents_children_have_isolated_contexts(self):
+        # each child writes its own todo list; nothing leaks into the
+        # parent's context, and one child's todos never reach another
+        provider = TaskKeyedProvider({
+            "alpha": [{"text": "", "tool_calls": [call(
+                "c1", "todo_write",
+                {"items": [{"text": "alpha-plan", "status": "done"}]})]},
+                      {"text": "alpha planned.", "tool_calls": []}],
+            "beta": [{"text": "", "tool_calls": [call(
+                "c1", "todo_write",
+                {"items": [{"text": "beta-plan", "status": "done"}]})]},
+                     {"text": "beta planned.", "tool_calls": []}],
+        })
+        self.ctx.provider = provider
+        out = la.run_tool(self.ctx, "spawn_agents",
+                          {"tasks": ["alpha task", "beta task"]})
+        self.assertIn("alpha planned.", out)
+        self.assertIn("beta planned.", out)
+        self.assertEqual(self.ctx.todos, [])  # children never touch parent
+        # and neither child's plan leaked into the other's result block
+        alpha_block = out[out.index("## 1."):out.index("## 2.")]
+        self.assertNotIn("beta-plan", alpha_block)
+        self.assertNotIn("alpha-plan", out[out.index("## 2."):])
+
+    def test_spawn_agents_validation(self):
+        self.assertIn("spawn_agents", la.TOOL_FUNCS)
+        self.ctx.provider = TaskKeyedProvider({})
+        self.assertTrue(la.run_tool(self.ctx, "spawn_agents",
+                                    {"tasks": []}).startswith("error:"))
+        self.assertIn("at most 8", la.run_tool(
+            self.ctx, "spawn_agents",
+            {"tasks": ["t%d" % i for i in range(9)]}))
+        one = la.run_tool(self.ctx, "spawn_agents", {"tasks": ["x"]})
+        self.assertIn("[spawn_agents: 1 task(s)]", one)  # one task works
+        self.ctx.provider = None
+        out = la.run_tool(self.ctx, "spawn_agents", {"tasks": ["x"]})
+        self.assertIn("no provider", out)
+        self.ctx.depth = 1
+        self.ctx.provider = TaskKeyedProvider({})
+        out = la.run_tool(self.ctx, "spawn_agents", {"tasks": ["x"]})
+        self.assertIn("depth cap", out)
 
 
 class TestAutomations(unittest.TestCase):

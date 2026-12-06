@@ -39,6 +39,7 @@ import argparse
 import codecs
 import difflib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import mimetypes
@@ -384,7 +385,8 @@ TOOL_SPECS = [
                         "context (same project, same tools). Use it for parallelisable research, "
                         "a large search, or an independent piece of work whose intermediate steps "
                         "would clutter your own context. The sub-agent returns only its final "
-                        "summary. Sub-agents cannot spawn further sub-agents."),
+                        "summary. Sub-agents cannot spawn further sub-agents. For several "
+                        "independent sub-tasks at once, use spawn_agents instead."),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -392,6 +394,28 @@ TOOL_SPECS = [
                 "max_steps": {"type": "integer", "description": "Step budget for the sub-agent (default 20, max 25)"},
             },
             "required": ["task"],
+        },
+    },
+    {
+        "name": "spawn_agents",
+        "description": ("Run several independent sub-tasks concurrently, one fresh sub-agent per "
+                        "task, and get one aggregated result back labelled per task. Use it when "
+                        "the work fans out — check these five modules, review these three files — "
+                        "instead of spawning one child at a time. Each child has its own isolated "
+                        "context and returns only its final summary; a child that fails reports "
+                        "its error in its own slot without failing the others. Sub-agents cannot "
+                        "spawn further sub-agents."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "tasks": {"type": "array", "items": {"type": "string"},
+                          "description": "The sub-tasks, one per child agent (at most 8)"},
+                "max_concurrent": {"type": "integer",
+                                   "description": "How many children run at once (default 3, max 5)"},
+                "max_steps": {"type": "integer",
+                              "description": "Step budget per child (default 20, max 25)"},
+            },
+            "required": ["tasks"],
         },
     },
     {
@@ -1593,6 +1617,31 @@ def tool_todo_write(ctx, items):
     return "\n".join(lines)
 
 
+def _run_child_agent(ctx, task, steps, index=None):
+    """Run one sub-agent turn in a fresh context (own messages, todos and
+    checkpoint stack; same project, same provider). Returns its final
+    text. Raises if the child's turn itself fails — callers that fan
+    out decide per child whether that is fatal."""
+    provider = ctx.provider
+    tag = "sub-agent" if index is None else "sub-agent %d" % (index + 1)
+
+    def child_print(text):
+        ctx.print_fn("  [%s] %s" % (tag, text))
+
+    child = Context(ctx.root, auto_yes=ctx.auto_yes, scanner=ctx.scanner,
+                    input_fn=ctx.input_fn, print_fn=child_print,
+                    shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
+                    allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
+                    depth=ctx.depth + 1, provider=provider)
+    system = (SYSTEM_PROMPT + "\n\nYou are a SUB-AGENT handling one delegated "
+              "sub-task. Work only on that sub-task, use tools as needed, and "
+              "finish with a concise summary of what you found or did — that "
+              "summary is all the main agent will see.")
+    child_messages = []
+    return agent_turn(provider, child, child_messages, task,
+                      max_steps=steps, system=system)
+
+
 def tool_spawn_agent(ctx, task, max_steps=20):
     """Delegate a sub-task to a fresh sub-agent (own context, same project).
 
@@ -1611,24 +1660,59 @@ def tool_spawn_agent(ctx, task, max_steps=20):
         steps = max(1, min(int(max_steps or 20), 25))
     except (TypeError, ValueError):
         steps = 20
-
-    def child_print(text):
-        ctx.print_fn("  [sub-agent] %s" % text)
-
-    child = Context(ctx.root, auto_yes=ctx.auto_yes, scanner=ctx.scanner,
-                    input_fn=ctx.input_fn, print_fn=child_print,
-                    shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
-                    allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
-                    depth=ctx.depth + 1, provider=provider)
-    system = (SYSTEM_PROMPT + "\n\nYou are a SUB-AGENT handling one delegated "
-              "sub-task. Work only on that sub-task, use tools as needed, and "
-              "finish with a concise summary of what you found or did — that "
-              "summary is all the main agent will see.")
-    child_messages = []
-    final = agent_turn(provider, child, child_messages, task,
-                       max_steps=steps, system=system)
+    final = _run_child_agent(ctx, task, steps)
     return _truncate("[sub-agent result]\n%s" % (final or "(no summary produced)"),
                      8000)
+
+
+def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20):
+    """Run several independent sub-tasks concurrently, one fresh sub-agent
+    per task, and return one aggregated result block labelled per task.
+
+    Each child gets its own isolated context (own messages, todos and
+    checkpoint stack), exactly like spawn_agent, and the same depth cap
+    applies. A child whose turn raises reports its error in its own
+    slot — the other children still run and their results still come
+    back. Use this for parallelisable work (check these five modules,
+    review these three files); use spawn_agent for a single sub-task.
+    """
+    if ctx.depth >= 1:
+        return "error: sub-agents cannot spawn sub-agents (depth cap reached)"
+    provider = ctx.provider
+    if provider is None:
+        return "error: no provider is attached to this session"
+    if not isinstance(tasks, list) or not tasks:
+        return "error: spawn_agents needs a non-empty list of tasks"
+    tasks = [t for t in tasks if isinstance(t, str) and t.strip()]
+    if not tasks:
+        return "error: spawn_agents needs a non-empty list of tasks"
+    if len(tasks) > 8:
+        return "error: spawn_agents takes at most 8 tasks (got %d)" % len(tasks)
+    try:
+        cap = max(1, min(int(max_concurrent or 3), 5))
+    except (TypeError, ValueError):
+        cap = 3
+    try:
+        steps = max(1, min(int(max_steps or 20), 25))
+    except (TypeError, ValueError):
+        steps = 20
+
+    def run_one(index_task):
+        index, task = index_task
+        try:
+            final = _run_child_agent(ctx, task, steps, index)
+        except Exception as e:
+            return index, "error: sub-agent %d failed: %s" % (index + 1, e)
+        return index, final or "(no summary produced)"
+
+    results = [None] * len(tasks)
+    with ThreadPoolExecutor(max_workers=min(cap, len(tasks))) as pool:
+        for index, final in pool.map(run_one, list(enumerate(tasks))):
+            results[index] = final
+    blocks = ["## %d. %s\n%s" % (i + 1, task, final)
+              for i, (task, final) in enumerate(zip(tasks, results))]
+    return _truncate("[spawn_agents: %d task(s)]\n\n%s"
+                     % (len(tasks), "\n\n".join(blocks)))
 
 
 def tool_make_audio(ctx, text, out, voice=None):
@@ -1972,6 +2056,7 @@ TOOL_FUNCS = {
     "todo_write": tool_todo_write,
     "loophalt_scan": tool_loophalt_scan,
     "spawn_agent": tool_spawn_agent,
+    "spawn_agents": tool_spawn_agents,
     "use_skill": tool_use_skill,
     "make_audio": tool_make_audio,
     "make_video": tool_make_video,
