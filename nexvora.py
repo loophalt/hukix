@@ -269,7 +269,7 @@ TOOL_SPECS = [
     },
     {
         "name": "run_shell",
-        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file).",
+        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on. On Windows the command runs through PowerShell (the approval shows the full powershell invocation); elsewhere it runs through the default shell. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file).",
         "properties": {
             "command": {"type": "string", "description": "The shell command to run"},
         },
@@ -651,7 +651,20 @@ class Context:
         return "restored %s to its previous content" % path
 
 
+def _normalize_path_arg(path, is_windows=None):
+    """Normalise a model-supplied path for the host platform (issue #98).
+
+    On Windows, backslashes are path separators, so `src\\main.py`
+    means `src/main.py`. On POSIX a backslash is a legal filename
+    character, so the path is left alone there.
+    """
+    if is_windows is None:
+        is_windows = _is_windows()
+    return path.replace("\\", "/") if is_windows else path
+
+
 def _resolve(ctx, path):
+    path = _normalize_path_arg(path)
     p = (ctx.root / path).resolve() if not os.path.isabs(path) else Path(path).resolve()
     if p != ctx.root and ctx.root not in p.parents:
         raise ToolError("path escapes the project root: %s" % path)
@@ -1006,7 +1019,14 @@ _LIST_FILES_CAP = 500
 
 
 def _glob_to_regex(pat):
-    """Translate one glob segment pattern to regex (`**` crosses directories)."""
+    """Translate one glob segment pattern to regex (`**` crosses directories).
+
+    Backslashes are normalised to `/` first, so a Windows-style pattern
+    like `src\\**\\*.py` matches the same paths as `src/**/*.py`
+    (issue #98). Glob patterns are matched against posix-style
+    project-relative paths throughout.
+    """
+    pat = pat.replace("\\", "/")
     out = []
     i, n = 0, len(pat)
     while i < n:
@@ -1362,6 +1382,15 @@ def _slugify(name):
     return slug or "app"
 
 
+def _scaffold_run_fence(is_windows=None):
+    """Fence language for the scaffold README's run block (issue #98):
+    the commands are the same on both platforms, but labelling the
+    block ```bash on Windows is wrong — PowerShell runs it."""
+    if is_windows is None:
+        is_windows = _is_windows()
+    return "powershell" if is_windows else "bash"
+
+
 def tool_scaffold_project(ctx, template, name, directory=None):
     if template not in TEMPLATES:
         raise ToolError("unknown template %r — available: %s"
@@ -1373,12 +1402,15 @@ def tool_scaffold_project(ctx, template, name, directory=None):
         raise ToolError("target directory %s exists and is not empty — refusing to overwrite"
                         % target.relative_to(ctx.root))
     files = TEMPLATES[template](name)
+    fence = _scaffold_run_fence()
     written = []
     for rel, content in sorted(files.items()):
         dest = target / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content.replace("{{NAME}}", name).replace("{{NAME_SLUG}}", _slugify(name)),
-                        encoding="utf-8")
+        text = content.replace("{{NAME}}", name).replace("{{NAME_SLUG}}", _slugify(name))
+        if rel == "README.md" and fence != "bash":
+            text = text.replace("```bash", "```" + fence)
+        dest.write_text(text, encoding="utf-8")
         written.append(str(dest.relative_to(ctx.root)))
         ctx.note_read(dest)  # scaffolded content is known to the agent
     return "Scaffolded %s project %r in %s:\n%s" % (
@@ -1827,16 +1859,78 @@ def tool_site_check(ctx, path="."):
     return "\n".join(lines)
 
 
-def _shell_first_word(command):
-    """First shell word of command, or None when it cannot be parsed."""
-    try:
-        words = shlex.split(command.strip(), posix=True)
-    except ValueError:
+def _is_windows():
+    """True on Windows, where there is no POSIX shell (issue #98)."""
+    return os.name == "nt"
+
+
+def _shell_argv(command, is_windows=None):
+    """(argv, display) for running a shell command.
+
+    On Windows the command runs through PowerShell — ``powershell
+    -NoProfile -NonInteractive -Command <command>`` — because cmd.exe
+    cannot run the Unix-style commands the model writes, and Claude
+    Code ships a dedicated PowerShell tool for the same reason. The
+    command is passed as one argv element, so no extra quoting or
+    escaping layer is added. On POSIX the command runs through the
+    default shell (argv None, shell=True) exactly as before.
+    `display` is the actual command the approval prompt shows.
+    """
+    if is_windows is None:
+        is_windows = _is_windows()
+    if is_windows:
+        argv = ["powershell", "-NoProfile", "-NonInteractive",
+                "-Command", command]
+        return argv, " ".join(argv[:-1]) + " " + command
+    return None, command
+
+
+def _shell_first_word(command, is_windows=False):
+    """First shell word of command, or None when it cannot be parsed.
+
+    On Windows the word is scanned PowerShell-style: a leading ``&``
+    call operator is skipped and both quote kinds group words, with
+    backtick escaping the next character. On POSIX, shlex does it.
+    """
+    text = command.strip()
+    if not text:
         return None
-    return words[0] if words else None
+    if not is_windows:
+        try:
+            words = shlex.split(text, posix=True)
+        except ValueError:
+            return None
+        return words[0] if words else None
+    if text.startswith("&"):
+        text = text[1:].lstrip()
+    out = []
+    i, n = 0, len(text)
+    quote = None
+    while i < n:
+        ch = text[i]
+        if quote is None and ch in " \t":
+            break
+        if ch == "`" and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch in "'\"":
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            else:
+                out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    if quote is not None:
+        return None
+    return "".join(out) or None
 
 
-def _shell_has_chaining(command):
+def _shell_has_chaining(command, is_windows=False):
     """True when command chains or substitutes beyond its first word.
 
     `;`, `&&`, `||`, `|`, newlines, backticks and `$(...)` outside quotes
@@ -1853,29 +1947,43 @@ def _shell_has_chaining(command):
             in_single = not in_single
         elif ch == '"' and not in_single:
             in_double = not in_double
-        elif ch in ";\n\r|&" and not in_single and not in_double:
+        elif ch in ";\n\r|" and not in_single and not in_double:
             return True
+        elif ch == "&" and not in_single and not in_double:
+            # On Windows a lone `&` is PowerShell's call operator, not
+            # chaining — only `&&` (PowerShell 7) chains. On POSIX `&`
+            # backgrounds the command, so any `&` chains there.
+            if is_windows:
+                if text[i:i + 2] == "&&":
+                    return True
+            else:
+                return True
         elif ch == "`" and not in_single:
-            return True
+            # POSIX command substitution; on Windows the backtick is
+            # just the escape character, so it never chains there.
+            if not is_windows:
+                return True
         elif ch == "$" and not in_single and i + 1 < len(text) and text[i + 1] == "(":
             return True
         i += 1
     return False
 
 
-def _shell_allowlisted(command, allow_shell):
+def _shell_allowlisted(command, allow_shell, is_windows=False):
     """True only when the command's first word is allowlisted and the
     command does not chain: `pytest --version` is fine, but
     `pytest; rm -rf ...`, `pytestx` and `echo $(id)` are not."""
-    first = _shell_first_word(command)
+    first = _shell_first_word(command, is_windows=is_windows)
     return (first is not None and first in allow_shell
-            and not _shell_has_chaining(command))
+            and not _shell_has_chaining(command, is_windows=is_windows))
 
 
 def tool_run_shell(ctx, command):
-    allowed = _shell_allowlisted(command, ctx.allow_shell)
+    win = _is_windows()
+    allowed = _shell_allowlisted(command, ctx.allow_shell, is_windows=win)
+    argv, display = _shell_argv(command, is_windows=win)
     if not ctx.auto_yes and not allowed:
-        ctx.print_fn("[shell] %s" % command)
+        ctx.print_fn("[shell] %s" % display)
         try:
             answer = ctx.input_fn("Allow this command? [y/N] ").strip().lower()
         except EOFError:
@@ -1883,10 +1991,14 @@ def tool_run_shell(ctx, command):
         if answer not in ("y", "yes"):
             return "user declined to run this command"
     if allowed and not ctx.auto_yes:
-        ctx.print_fn("[shell · allowlisted] %s" % command)
+        ctx.print_fn("[shell · allowlisted] %s" % display)
     try:
-        proc = subprocess.run(command, shell=True, cwd=str(ctx.root),
-                              capture_output=True, text=True, timeout=ctx.shell_timeout)
+        if argv is None:
+            proc = subprocess.run(command, shell=True, cwd=str(ctx.root),
+                                  capture_output=True, text=True, timeout=ctx.shell_timeout)
+        else:
+            proc = subprocess.run(argv, cwd=str(ctx.root),
+                                  capture_output=True, text=True, timeout=ctx.shell_timeout)
     except subprocess.TimeoutExpired:
         raise ToolError("command timed out after %ds" % ctx.shell_timeout)
     out = (proc.stdout or "") + (proc.stderr or "")
@@ -2433,8 +2545,13 @@ def _run_hook(ctx, hook_name):
     if not cmd:
         return ""
     try:
-        proc = subprocess.run(cmd, shell=True, cwd=str(ctx.root),
-                              capture_output=True, text=True, timeout=60)
+        argv, _display = _shell_argv(cmd)
+        if argv is None:
+            proc = subprocess.run(cmd, shell=True, cwd=str(ctx.root),
+                                  capture_output=True, text=True, timeout=60)
+        else:
+            proc = subprocess.run(argv, cwd=str(ctx.root),
+                                  capture_output=True, text=True, timeout=60)
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()
         return "\n[hook %s exit %d] %s" % (hook_name, proc.returncode, out[:800]) if out \
             else "\n[hook %s exit %d]" % (hook_name, proc.returncode)
