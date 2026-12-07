@@ -70,6 +70,7 @@ VERSION = "0.10.7"
 EXIT_OK = 0
 EXIT_PROVIDER_ERROR = 1   # provider call failed (network, API error, stream cut)
 EXIT_STEP_CAP = 3         # turn stopped after --max-steps without finishing
+EXIT_USAGE_LIMIT = 4      # hard provider usage limit outlasted the watchdog waits
 EXIT_INTERRUPTED = 130    # user pressed Ctrl-C (matches the shell convention)
 
 # One-shot turn outcomes, reported by agent_turn on ctx.last_turn_outcome
@@ -79,6 +80,7 @@ TURN_STEP_CAP = "step_cap"
 TURN_PROVIDER_ERROR = "provider_error"
 TURN_INTERRUPTED = "interrupted"
 TURN_MALFORMED_CALL = "malformed_call"
+TURN_USAGE_LIMIT = "usage_limit"
 
 # Requeries: how many times a turn re-asks the model after a tool call
 # whose arguments were not valid JSON. The model gets a targeted correction
@@ -112,6 +114,19 @@ RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
 
 class ToolError(Exception):
     pass
+
+
+class UsageLimitError(ToolError):
+    """Hard provider usage/quota exhaustion (fixes #34).
+
+    Distinct from a transient rate limit: the run should pause and
+    resume after the wait instead of dying. ``retry_after`` is the
+    provider-supplied wait in seconds, or None when it supplied none.
+    """
+
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 # --------------------------------------------------------------------------
@@ -502,6 +517,14 @@ class Context:
         # composed by build_system_prompt, preserved across /clear.
         self.system_prompt = system_prompt
         self.append_system_prompt = append_system_prompt
+        # Usage-limit watchdog (fixes #34): how many limit waits one turn
+        # rides out before giving up, the fallback wait when the provider
+        # supplies no Retry-After (None = env/default), and the sleep
+        # function (injectable for tests; Ctrl+C during it aborts).
+        self.usage_limit_max_waits = 12
+        self.usage_limit_wait_seconds = None
+        self.usage_limit_sleep = None
+        self.usage_limit_waits = 0
 
     def checkpoint(self, path):
         """Snapshot a file's current state before it is changed (for /undo).
@@ -2774,6 +2797,27 @@ def _parse_retry_after(value, now=None):
     return max(0.0, (when - now).total_seconds())
 
 
+_HARD_USAGE_LIMIT_PHRASES = (
+    "insufficient_quota", "quota exceeded", "exceeded your current quota",
+    "usage limit", "usage_limit", "billing hard limit",
+    "credit balance is too low", "rate_limit_exceeded",
+)
+
+
+def _is_hard_usage_limit(body, retry_after=None):
+    """True when a 429 is quota exhaustion, not a transient rate limit.
+
+    Either the provider says so (quota/billing wording in the body) or
+    its Retry-After is longer than the short-retry cap, meaning the
+    short backoff loop cannot ride it out and the watchdog must pause
+    the run instead (fixes #34).
+    """
+    if retry_after is not None and retry_after > RETRY_MAX_DELAY:
+        return True
+    text = str(body or "").lower()
+    return any(phrase in text for phrase in _HARD_USAGE_LIMIT_PHRASES)
+
+
 def _retry_delay(attempt, retry_after=None, rand=None):
     """Seconds to wait before retry `attempt` (0-based).
 
@@ -2910,13 +2954,18 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
                 return data
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")[:600]
+            header = e.headers.get("Retry-After") if e.headers else None
+            retry_after = _parse_retry_after(header)
+            if e.code == 429 and _is_hard_usage_limit(body, retry_after):
+                debug_log("provider response", "usage limit HTTP 429")
+                raise UsageLimitError(
+                    "provider usage limit (HTTP 429): %s" % body,
+                    retry_after=retry_after)
             if e.code != 429 and e.code < 500:
                 debug_log("provider response", "error HTTP %d" % e.code)
                 raise ToolError("provider HTTP %d: %s" % (e.code, body))
             last_err = ToolError("provider HTTP %d: %s" % (e.code, body))
             debug_log("provider response", "error HTTP %d" % e.code)
-            header = e.headers.get("Retry-After") if e.headers else None
-            retry_after = _parse_retry_after(header)
             reason = "HTTP %d" % e.code
             if retry_after is not None:
                 reason += ", Retry-After honoured"
@@ -2941,6 +2990,12 @@ def _http_sse(url, payload, headers, timeout=300):
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")[:600]
+        header = e.headers.get("Retry-After") if e.headers else None
+        retry_after = _parse_retry_after(header)
+        if e.code == 429 and _is_hard_usage_limit(body, retry_after):
+            raise UsageLimitError(
+                "provider usage limit (HTTP 429): %s" % body,
+                retry_after=retry_after)
         raise ToolError("provider HTTP %d: %s" % (e.code, body))
     except urllib.error.URLError as e:
         raise ToolError("provider unreachable: %s" % e.reason)
@@ -3604,6 +3659,64 @@ def _malformed_call_message(tc):
             % (tc["name"], tc["args_error"], expected, raw))
 
 
+def _usage_limit_wait_seconds(ctx, error):
+    """How long the watchdog pauses for one usage-limit hit (#34).
+
+    The provider's Retry-After wins; otherwise the configured fallback
+    (ctx.usage_limit_wait_seconds, then $NEXVORA_USAGE_LIMIT_WAIT_SECONDS,
+    then 60s).
+    """
+    if getattr(error, "retry_after", None) is not None:
+        return max(0.0, float(error.retry_after))
+    configured = getattr(ctx, "usage_limit_wait_seconds", None)
+    if configured is None:
+        configured = os.environ.get("NEXVORA_USAGE_LIMIT_WAIT_SECONDS")
+    try:
+        return max(0.0, float(configured))
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def _call_with_usage_limit_watchdog(ctx, call):
+    """Run one provider call, pausing through hard usage limits (#34).
+
+    On a UsageLimitError the run pauses instead of exiting: it displays
+    the wait and the expected resume time, sleeps (Ctrl+C during the
+    sleep aborts the turn), then retries the exact same call, so the
+    session continues from the message state where it stopped — no
+    duplicated user turn, one continuous transcript. After
+    ctx.usage_limit_max_waits waits it gives up, records the
+    TURN_USAGE_LIMIT outcome, and re-raises.
+    """
+    waits = 0
+    try:
+        max_waits = int(getattr(ctx, "usage_limit_max_waits", 12))
+    except (TypeError, ValueError):
+        max_waits = 12
+    while True:
+        try:
+            return call()
+        except UsageLimitError as e:
+            if waits >= max_waits:
+                ctx.last_turn_outcome = TURN_USAGE_LIMIT
+                raise
+            waits += 1
+            ctx.usage_limit_waits = getattr(ctx, "usage_limit_waits", 0) + 1
+            wait = _usage_limit_wait_seconds(ctx, e)
+            resume_at = datetime.now(timezone.utc) + timedelta(seconds=wait)
+            ctx.last_turn_outcome = TURN_USAGE_LIMIT
+            ctx.print_fn(
+                "(usage limit reached; waiting %.0fs, resuming at %s UTC "
+                "— press Ctrl+C to abort)"
+                % (wait, resume_at.strftime("%Y-%m-%d %H:%M:%S")))
+            debug_log("usage limit",
+                      "wait %.0fs, resume %s" % (wait, resume_at.isoformat()))
+            sleep = getattr(ctx, "usage_limit_sleep", None) or time.sleep
+            sleep(wait)
+            ctx.last_turn_outcome = TURN_COMPLETED
+            ctx.print_fn("(usage limit wait over; resuming)")
+
+
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     """Run one user turn (possibly many model/tool steps). Returns final text.
 
@@ -3617,6 +3730,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     ctx.provider = provider
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
+    ctx.usage_limit_waits = 0
     messages.append({"role": "user", "content": user_text})
     final_text = ""
     usage_in = usage_out = 0
@@ -3628,24 +3742,37 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         if _estimate_tokens(messages) > budget:
             _compact_context(provider, system or SYSTEM_PROMPT, messages,
                              budget=budget)
-        resp = None
         streamed = {"shown": False}
         stream_fn = getattr(ctx, "stream_fn", None)
         chat_stream = getattr(provider, "chat_stream", None)
-        if chat_stream is not None and stream_fn is not None:
-            def _on_text(chunk):
-                streamed["shown"] = True
-                stream_fn(chunk)
-            try:
-                resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
-                if streamed["shown"]:
-                    stream_fn("\n")
-            except Exception as e:
-                if streamed["shown"]:
-                    raise ToolError("stream interrupted: %s" % e)
-                resp = None  # nothing shown yet — fall back to a plain call
-        if resp is None:
-            resp = provider.chat(system or SYSTEM_PROMPT, messages)
+
+        def _provider_call():
+            if chat_stream is not None and stream_fn is not None:
+                def _on_text(chunk):
+                    streamed["shown"] = True
+                    stream_fn(chunk)
+                try:
+                    result = chat_stream(system or SYSTEM_PROMPT, messages,
+                                         _on_text)
+                except UsageLimitError:
+                    if streamed["shown"]:
+                        # Partial output already shown: retrying would
+                        # duplicate it, so this stays a stream failure.
+                        raise ToolError(
+                            "stream interrupted: usage limit reached "
+                            "mid-stream")
+                    raise
+                except Exception as e:
+                    if streamed["shown"]:
+                        raise ToolError("stream interrupted: %s" % e)
+                    # nothing shown yet — fall back to a plain call below
+                else:
+                    if streamed["shown"]:
+                        stream_fn("\n")
+                    return result
+            return provider.chat(system or SYSTEM_PROMPT, messages)
+
+        resp = _call_with_usage_limit_watchdog(ctx, _provider_call)
         u = resp.get("usage") or {}
         usage_in += u.get("input", 0)
         usage_out += u.get("output", 0)
@@ -4336,6 +4463,7 @@ def main(argv=None):
         description="Nexvora — terminal coding agent with the Loophalt security scanner built in.",
         epilog=("Exit codes (one-shot mode): 0 completed, 1 provider error, "
                 "2 usage or config error, 3 step/budget cap reached, "
+                "4 usage limit outlasted the watchdog waits, "
                 "130 interrupted (Ctrl-C). "
                 "With --json the same outcome is printed as a JSON object. "
                 "Full table: docs/cli-reference.md."))
@@ -4498,6 +4626,13 @@ def main(argv=None):
             outcome = TURN_INTERRUPTED
             exit_code = EXIT_INTERRUPTED
             print("\n(interrupted)", file=sys.stderr)
+        except UsageLimitError as e:
+            outcome = TURN_USAGE_LIMIT
+            exit_code = EXIT_USAGE_LIMIT
+            # Preserve the exact message state so --resume continues
+            # where the watchdog gave up.
+            save_session("last", messages, root=ctx.root)
+            print("error: usage limit: %s" % e, file=sys.stderr)
         except ToolError as e:
             outcome = TURN_PROVIDER_ERROR
             exit_code = EXIT_PROVIDER_ERROR
@@ -4539,6 +4674,10 @@ def main(argv=None):
             agent_turn(session.provider, ctx, session.messages, line,
                        max_steps=session.max_steps, system=session.system)
             save_session("last", session.messages, root=ctx.root)
+        except UsageLimitError as e:
+            save_session("last", session.messages, root=ctx.root)
+            print("error: usage limit: %s (session saved; /resume to "
+                  "continue after the limit resets)" % e)
         except ToolError as e:
             print("error: %s" % e)
         except KeyboardInterrupt:
