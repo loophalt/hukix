@@ -15,13 +15,19 @@ concurrency:
 
 jobs:
   selftest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         # Oldest supported Python (see requires-python in pyproject.toml)
-        # and the current release, on Linux.
+        # and the current release, on Linux; the current release on
+        # Windows too, so the PowerShell/path handling (issue #98) is
+        # exercised on its home platform.
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.9", "3.14"]
+        exclude:
+          - os: windows-latest
+            python-version: "3.9"
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python ${{ matrix.python-version }}
