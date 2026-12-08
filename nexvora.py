@@ -2701,6 +2701,13 @@ def run_tool(ctx, name, args):
 #                            "env": {"KEY": "value"},
 #                            "timeout": 30}}
 # Their tools appear as mcp__<server>__<tool> alongside the built-ins.
+# Servers connect lazily by default (fixes #88): tool specs are
+# registered from the cached discovery in ~/.nexvora/mcp-tools-cache.json
+# and the server process only starts on the first call to one of its
+# tools, so an unused or broken server costs nothing at launch. A
+# server with no cached tool list connects once at startup to discover
+# (and cache) its tools; later launches are lazy. Set "mcp_eager": true
+# (or per-server "eager": true / "lazy": false) for fail-fast startup.
 # "timeout" is the per-call limit in seconds (default 60); a call that
 # exceeds it fails with a model-readable error naming the server and
 # tool. A crashed server is restarted once automatically; if it crashes
@@ -2729,19 +2736,30 @@ class McpServer:
       down note includes.
     """
 
-    def __init__(self, name, command, env=None, timeout=None, print_fn=None):
+    def __init__(self, name, command, env=None, timeout=None, print_fn=None,
+                 lazy=False, cached_tools=None):
         self.name = name
         self.command = command
         self.env = env
         self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
         self.print_fn = print_fn or print
-        self.tools = []
+        # Lazy startup (fixes #88): with lazy=True no process is spawned
+        # here; `tools` holds the cached discovery so specs can be
+        # registered, and ensure_connected() starts the server on the
+        # first actual call.
+        self.lazy = lazy
+        self.connected = False
+        self.proc = None
+        self._stderr = None
+        self.cache_path = None
+        self.tools = list(cached_tools or [])
         self.down = False
         self._restarts = 0
         self._id = 0
         self._stderr_path = os.path.join(
             tempfile.gettempdir(), "nexvora-mcp-%s-stderr.log" % name)
-        self._start()
+        if not lazy:
+            self._start()
 
     def _start(self):
         full_env = dict(os.environ)
@@ -2855,7 +2873,35 @@ class McpServer:
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         result = self._request("tools/list")
         self.tools = result.get("tools", [])
+        self.connected = True
         return self.tools
+
+    def ensure_connected(self):
+        """Start a lazy server on first use (fixes #88).
+
+        A failure here is reported on the call that triggered it, not
+        at startup. On success the freshly discovered tools replace the
+        cached specs and refresh the discovery cache.
+        """
+        if self.connected:
+            return self.tools
+        try:
+            self._start()
+            tools = self.connect()
+        except Exception as e:
+            self.connected = False
+            self._terminate_proc()
+            self.proc = None
+            raise ToolError(
+                "MCP server '%s' failed to connect on first use: %s"
+                % (self.name, e))
+        _register_mcp_tools(self, tools)
+        if self.cache_path:
+            _save_mcp_cache_entry(self.cache_path, self.name,
+                                  self.command, tools)
+        self.print_fn("MCP '%s': connected on first use, %d tool(s)"
+                      % (self.name, len(tools)))
+        return tools
 
     def restart(self):
         """Re-spawn a crashed server and re-run initialize + tools/list."""
@@ -2866,6 +2912,7 @@ class McpServer:
     def _withdraw(self, reason):
         """Mark the server down and remove its tools from the registry."""
         self.down = True
+        self.connected = False
         prefix = "mcp__%s__" % self.name
         DYNAMIC_TOOLS[:] = [t for t in DYNAMIC_TOOLS
                             if not t["name"].startswith(prefix)]
@@ -2882,6 +2929,8 @@ class McpServer:
         if self.down:
             return ("error: MCP server '%s' is down — its tools were "
                     "withdrawn" % self.name)
+        if not self.connected:
+            self.ensure_connected()  # lazy first use (fixes #88)
         label = "tool '%s'" % tool
         try:
             result = self._request("tools/call",
@@ -2935,7 +2984,8 @@ class McpServer:
         """
         proc = self.proc
         if proc is None:
-            return "already exited"
+            return "not connected"  # lazy server never used (fixes #88)
+        self.connected = False
         if proc.poll() is None:
             self._signal_group(signal.SIGTERM)
             try:
@@ -2984,42 +3034,151 @@ class McpServer:
                 pass
 
 
-def connect_mcp_servers(config, print_fn=print):
-    """Spawn every configured MCP server and register its tools.
+def _mcp_cache_path(cache_path=None):
+    """Where cached MCP tool discovery lives (fixes #88)."""
+    if cache_path:
+        return Path(cache_path)
+    env = os.environ.get("NEXVORA_MCP_CACHE", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".nexvora" / "mcp-tools-cache.json"
 
-    Returns the list of live McpServer objects. A server that fails to
-    start is reported and skipped — it never blocks the session. Each
-    server takes an optional "timeout" (seconds per call, default 60).
+
+def _load_mcp_cache(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _cached_mcp_tools(cache, name, command):
+    """Cached tool list for a server, or None on a cache miss.
+
+    The entry only counts when the configured command still matches
+    the one the tools were discovered from.
+    """
+    entry = cache.get(name)
+    if not isinstance(entry, dict) or entry.get("command") != list(command):
+        return None
+    tools = entry.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return None
+    if not all(isinstance(t, dict) and t.get("name") for t in tools):
+        return None
+    return tools
+
+
+def _save_mcp_cache_entry(path, name, command, tools):
+    """Record a server's discovered tools (best effort, never fatal).
+
+    Only the command and tool specs are stored — never env values,
+    which may carry secrets.
+    """
+    try:
+        cache = _load_mcp_cache(path)
+        cache[name] = {
+            "command": list(command),
+            "tools": [{"name": t["name"],
+                       "description": t.get("description", ""),
+                       "inputSchema": t.get("inputSchema") or {}}
+                      for t in tools if isinstance(t, dict) and t.get("name")],
+        }
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _register_mcp_tools(server, tools):
+    """(Re)register a server's tool specs and dispatch entries."""
+    prefix = "mcp__%s__" % server.name
+    DYNAMIC_TOOLS[:] = [t for t in DYNAMIC_TOOLS
+                        if not t["name"].startswith(prefix)]
+    for key in [k for k in MCP_DISPATCH if k.startswith(prefix)]:
+        del MCP_DISPATCH[key]
+    for tool in tools:
+        schema = tool.get("inputSchema") or {}
+        full = "mcp__%s__%s" % (server.name, tool["name"])
+        DYNAMIC_TOOLS.append({
+            "name": full,
+            "description": "[MCP %s] %s" % (server.name,
+                                            tool.get("description", "")),
+            "properties": schema.get("properties", {}),
+            "required": schema.get("required", []),
+        })
+        MCP_DISPATCH[full] = (server, tool["name"])
+
+
+def _mcp_server_is_lazy(config, cfg):
+    """Lazy by default (#88); eager stays available via config."""
+    cfg = cfg or {}
+    if "lazy" in cfg:
+        return bool(cfg["lazy"])
+    if "eager" in cfg:
+        return not cfg["eager"]
+    if config.get("mcp_eager"):
+        return False
+    return bool(config.get("mcp_lazy", True))
+
+
+def connect_mcp_servers(config, print_fn=print, cache_path=None):
+    """Register every configured MCP server's tools.
+
+    Servers are lazy by default (fixes #88): with a cached tool list
+    the specs are registered from cache and no process starts until
+    the first call to one of the server's tools. A lazy server with
+    no cached discovery connects once here so its tools can be seen
+    (and cached); later launches are lazy. "mcp_eager": true (or
+    per-server "eager": true) restores fail-fast startup. Returns the
+    McpServer objects; a server that fails its startup/discovery
+    connect is reported and skipped — it never blocks the session.
+    Each server takes an optional "timeout" (seconds per call,
+    default 60).
     """
     servers = []
+    path = _mcp_cache_path(cache_path)
+    cache = _load_mcp_cache(path)
     for name, cfg in (config.get("mcp_servers") or {}).items():
         command = (cfg or {}).get("command")
         if not command:
             print_fn("MCP '%s': no command configured — skipped" % name)
+            continue
+        lazy = _mcp_server_is_lazy(config, cfg)
+        cached = _cached_mcp_tools(cache, name, command) if lazy else None
+        if cached is not None:
+            server = McpServer(name, command, (cfg or {}).get("env"),
+                               timeout=(cfg or {}).get("timeout"),
+                               print_fn=print_fn, lazy=True,
+                               cached_tools=cached)
+            server.cache_path = path
+            _register_mcp_tools(server, cached)
+            servers.append(server)
+            print_fn("MCP '%s': lazy, %d tool(s) from cache — connects "
+                     "on first use" % (name, len(cached)))
             continue
         server = None
         try:
             server = McpServer(name, command, (cfg or {}).get("env"),
                                timeout=(cfg or {}).get("timeout"),
                                print_fn=print_fn)
+            server.cache_path = path
             tools = server.connect()
         except Exception as e:
             print_fn("MCP '%s': failed to start (%s) — skipped" % (name, e))
             if server is not None:
                 server.close()  # never leave a spawned child behind
             continue
-        for tool in tools:
-            schema = tool.get("inputSchema") or {}
-            full = "mcp__%s__%s" % (name, tool["name"])
-            DYNAMIC_TOOLS.append({
-                "name": full,
-                "description": "[MCP %s] %s" % (name, tool.get("description", "")),
-                "properties": schema.get("properties", {}),
-                "required": schema.get("required", []),
-            })
-            MCP_DISPATCH[full] = (server, tool["name"])
+        _register_mcp_tools(server, tools)
+        _save_mcp_cache_entry(path, name, command, tools)
         servers.append(server)
-        print_fn("MCP '%s': connected, %d tool(s)" % (name, len(tools)))
+        print_fn("MCP '%s': connected, %d tool(s)%s"
+                 % (name, len(tools),
+                    " (tools cached; later launches connect lazily)"
+                    if lazy else ""))
     return servers
 
 
@@ -4027,7 +4186,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
 
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
-               "allow_shell", "hooks", "mcp_servers", "require_prior_read"}
+               "allow_shell", "hooks", "mcp_servers", "require_prior_read",
+               "mcp_lazy", "mcp_eager"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -4427,8 +4587,9 @@ def validate_config_data(data, path=".nexvora.json"):
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 error(key, "a positive integer", value)
-    if "auto_yes" in data and not isinstance(data["auto_yes"], bool):
-        error("auto_yes", "a boolean", data["auto_yes"])
+    for key in ("auto_yes", "mcp_lazy", "mcp_eager"):
+        if key in data and not isinstance(data[key], bool):
+            error(key, "a boolean", data[key])
     if ("require_prior_read" in data
             and not isinstance(data["require_prior_read"], bool)):
         error("require_prior_read", "a boolean", data["require_prior_read"])
@@ -4459,7 +4620,8 @@ def validate_config_data(data, path=".nexvora.json"):
                     error(prefix, "an object with command, env and timeout",
                           server)
                     continue
-                unknown_server = sorted(set(server) - {"command", "env", "timeout"})
+                unknown_server = sorted(set(server) - {"command", "env", "timeout",
+                                                       "lazy", "eager"})
                 if unknown_server:
                     warnings.append("%s: %s: unknown key(s): %s"
                                     % (path, prefix, ", ".join(unknown_server)))
@@ -4475,6 +4637,9 @@ def validate_config_data(data, path=".nexvora.json"):
                         for k, v in env.items()):
                     error(prefix + ".env",
                           "an object mapping names to string values", env)
+                for key in ("lazy", "eager"):
+                    if key in server and not isinstance(server[key], bool):
+                        error(prefix + "." + key, "a boolean", server[key])
                 if "timeout" in server:
                     timeout = server["timeout"]
                     if isinstance(timeout, bool) or not isinstance(
