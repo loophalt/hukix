@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Lifecycle hooks (fixes #71). Config-defined command hooks now fire
+  at `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and
+  `SessionStart`, receiving a JSON event on stdin. A `PreToolUse` hook
+  exiting with code 2 blocks the call and its stderr is shown to the
+  model as the reason; any other hook failure is warned about once and
+  never crashes the loop. Unknown hook names warn at config validation.
+  7 new selftests (265 total).
 - Stale-write protection (fixes #102). The prior-read registry now
   stores a SHA-256 of the content read (hashed in bounded chunks) and
   the file's device/inode next to mtime and size, so `edit_file` and
