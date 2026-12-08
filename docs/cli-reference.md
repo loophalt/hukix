@@ -40,6 +40,7 @@ to tell success from failure without parsing output.
 | 1 | `provider_error` | The provider call failed (network error, API error, or the response stream was cut off). |
 | 2 | — | Usage or config error (bad flag, invalid `.nexvora.json`, missing API key). |
 | 3 | `step_cap` | The turn stopped after `--max-steps` without finishing. Raise `--max-steps` or split the task and retry. |
+| 3 | `loop_detected` | The turn stopped because the model repeated the identical tool call (same tool, same arguments) 5 times in one run; the 3rd repeat already carried a corrective observation. Change approach or split the task and retry. |
 | 130 | `interrupted` | The user pressed Ctrl-C during the run (the usual shell convention for SIGINT). |
 
 Interactive sessions always exit 0 on a clean `/exit` or EOF; these codes
@@ -55,7 +56,8 @@ nothing else, so it is safe to parse in scripts:
 ```
 
 The `outcome` field carries the same value as the exit-code table above
-(`completed`, `provider_error`, `step_cap`, `interrupted`); `exit_code`
+(`completed`, `provider_error`, `step_cap`, `loop_detected`,
+`interrupted`); `exit_code`
 is the matching numeric code and `text` is the agent's final message
 (empty when the run failed before producing one). Human-readable output
 (the banner, the agent's working notes, error messages) goes to stderr

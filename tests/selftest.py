@@ -2960,6 +2960,188 @@ class TestMalformedToolCallRequery(unittest.TestCase):
 
 
 
+class TestLoopDetection(unittest.TestCase):
+    """Loop detection (fixes #7): identical (tool, arguments) calls are
+    counted per run; the 3rd repeat carries a corrective observation,
+    the 5th stops the run, and sub-agent runs count independently."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "hello.txt").write_text("hi there\n", encoding="utf-8")
+        (self.root / "other.txt").write_text("other\n", encoding="utf-8")
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _tool_results(self, messages):
+        return [m["content"] for m in messages if m["role"] == "tool"]
+
+    def test_warning_injected_at_third_repeat(self):
+        # key order varies between repeats: canonicalisation must still
+        # recognise them as the identical call
+        script = [
+            {"text": "", "tool_calls": [
+                call("c1", "grep", {"pattern": "hi", "path": "."})]},
+            {"text": "", "tool_calls": [
+                call("c2", "grep", {"path": ".", "pattern": "hi"})]},
+            {"text": "", "tool_calls": [
+                call("c3", "grep", {"pattern": "hi", "path": "."})]},
+            {"text": "changing approach, done", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "search it")
+        results = self._tool_results(messages)
+        self.assertEqual(len(results), 3)
+        self.assertNotIn("loop detected", results[0])
+        self.assertNotIn("loop detected", results[1])
+        # the 3rd repeat still executed, and its result — the message
+        # the model reads next — carries the corrective observation
+        self.assertIn("hello.txt", results[2])
+        self.assertIn("loop detected", results[2])
+        self.assertIn("change approach", results[2])
+        self.assertEqual(final, "changing approach, done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+
+    def test_run_stops_at_fifth_repeat(self):
+        step = {"text": "", "tool_calls": [
+            call("c", "read_file", {"path": "hello.txt"})]}
+        provider = ScriptedProvider([dict(step) for _ in range(10)])
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "read it",
+                              max_steps=40)
+        # stopped by loop detection, not by the step cap: the model was
+        # asked exactly 5 times and the 5th call never executed
+        self.assertEqual(provider.calls, 5)
+        results = self._tool_results(messages)
+        self.assertEqual(len(results), 5)
+        self.assertIn("hi there", results[3])       # 4th still ran
+        self.assertIn("loop detected", results[3])  # ...with a warning
+        self.assertIn("not executed", results[4])
+        self.assertNotIn("hi there", results[4])
+        self.assertEqual(self.ctx.last_turn_outcome, "loop_detected")
+        self.assertIn("stopped: loop detected", final)
+        self.assertTrue(any("stopped: loop detected" in line
+                            for line in self.printed))
+
+    def test_batch_crossing_stop_keeps_results_paired(self):
+        # six identical calls in ONE response: the first four execute,
+        # the 5th stops the run, and the 6th still gets a paired
+        # not-executed result — no orphan tool call in the transcript
+        provider = ScriptedProvider([{"text": "", "tool_calls": [
+            call("c%d" % i, "read_file", {"path": "hello.txt"})
+            for i in range(6)]}])
+        messages = []
+        la.agent_turn(provider, self.ctx, messages, "read it six times")
+        self.assertEqual(provider.calls, 1)
+        results = self._tool_results(messages)
+        self.assertEqual(len(results), 6)
+        self.assertIn("hi there", results[3])
+        self.assertIn("not executed", results[4])
+        self.assertIn("not executed", results[5])
+        self.assertEqual(self.ctx.last_turn_outcome, "loop_detected")
+
+    def test_distinct_calls_do_not_trigger(self):
+        # same tool with different arguments, and a different tool with
+        # the same arguments, are different signatures — none of these
+        # six calls is a repeat, so no warning and no stop
+        script = [
+            {"text": "", "tool_calls": [call("c1", "read_file",
+                                             {"path": "hello.txt"})]},
+            {"text": "", "tool_calls": [call("c2", "read_file",
+                                             {"path": "other.txt"})]},
+            {"text": "", "tool_calls": [call("c3", "grep",
+                                             {"pattern": "hi"})]},
+            {"text": "", "tool_calls": [call("c4", "grep",
+                                             {"pattern": "other"})]},
+            {"text": "", "tool_calls": [call("c5", "list_files",
+                                             {"path": "."})]},
+            {"text": "", "tool_calls": [call("c6", "read_file",
+                                             {"path": "hello.txt",
+                                              "offset": 1})]},
+            {"text": "all distinct, done", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "look around")
+        self.assertEqual(final, "all distinct, done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        for result in self._tool_results(messages):
+            self.assertNotIn("loop detected", result)
+
+    def test_interleaved_calls_still_accumulate(self):
+        # counts are per run and are not reset by different calls in
+        # between: A/B/A/B/A warns on the 3rd A
+        a = lambda cid: {"text": "", "tool_calls": [
+            call(cid, "read_file", {"path": "hello.txt"})]}
+        b = lambda cid: {"text": "", "tool_calls": [
+            call(cid, "read_file", {"path": "other.txt"})]}
+        provider = ScriptedProvider(
+            [a("c1"), b("c2"), a("c3"), b("c4"), a("c5"),
+             {"text": "done", "tool_calls": []}])
+        messages = []
+        la.agent_turn(provider, self.ctx, messages, "alternate")
+        results = self._tool_results(messages)
+        self.assertNotIn("loop detected", results[2])  # 2nd A
+        self.assertIn("loop detected", results[4])     # 3rd A
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+
+    def test_signature_canonicalisation(self):
+        sig = la._tool_call_signature
+        # dict ordering does not matter, at any depth
+        self.assertEqual(sig("t", {"a": 1, "b": {"x": 1, "y": 2}}),
+                         sig("t", {"b": {"y": 2, "x": 1}, "a": 1}))
+        # tool name and argument values/types do matter
+        self.assertNotEqual(sig("t", {"a": 1}), sig("u", {"a": 1}))
+        self.assertNotEqual(sig("t", {"a": 1}), sig("t", {"a": "1"}))
+        self.assertNotEqual(sig("t", {"a": 1}), sig("t", {"a": True}))
+        self.assertNotEqual(sig("t", {"a": 1}), sig("t", {"a": 1.0}))
+        # non-JSON values canonicalise safely instead of raising
+        self.assertEqual(sig("t", {"a": (1, 2)}), sig("t", {"a": [1, 2]}))
+        self.assertEqual(sig("t", {"a": {1, 2}}), sig("t", {"a": {2, 1}}))
+        self.assertEqual(sig("t", {"a": b"x"}), sig("t", {"a": b"x"}))
+        self.assertEqual(sig("t", {"a": float("nan")}),
+                         sig("t", {"a": float("nan")}))
+        cyclic = {}
+        cyclic["self"] = cyclic
+        self.assertEqual(sig("t", cyclic), sig("t", cyclic))
+
+    def test_sub_agent_counters_are_independent(self):
+        # Each child repeats the identical read 4 times (warning at its
+        # 3rd, but no stop) and then answers. The parent spawns the
+        # identical sub-task twice. If counters were shared with the
+        # parent or across children, the second child's reads would
+        # reach the stop threshold and it would never produce its
+        # summary; with per-run counters both children finish.
+        def child_script():
+            steps = [{"text": "", "tool_calls": [
+                call("k%d" % i, "read_file", {"path": "hello.txt"})]}
+                for i in range(4)]
+            steps.append({"text": "child summary", "tool_calls": []})
+            return steps
+
+        spawn = {"text": "", "tool_calls": [
+            call("s", "spawn_agent", {"task": "read hello"})]}
+        script = ([dict(spawn)] + child_script()
+                  + [dict(spawn)] + child_script()
+                  + [{"text": "parent done", "tool_calls": []}])
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "delegate twice")
+        self.assertEqual(final, "parent done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        results = self._tool_results(messages)
+        self.assertEqual(len(results), 2)
+        for result in results:
+            self.assertIn("[sub-agent result]", result)
+            self.assertIn("child summary", result)
+            self.assertNotIn("stopped: loop detected", result)
+
+
 class TestConversationCheckpoints(unittest.TestCase):
     """Conversation checkpoints (fixes #10): snapshot per user turn,
     rewind restores messages and files together, --rewind forks."""

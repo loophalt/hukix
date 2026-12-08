@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Loop detection (fixes #7). The agent loop now counts identical
+  (tool, arguments) calls per run — arguments are canonicalised, so
+  dict key order does not disguise a repeat, and interleaving different
+  calls does not reset a count. The 3rd identical call still runs but
+  its result carries a system observation telling the model it is
+  looping and must change approach; the 5th is not executed and stops
+  the run with a clear message (outcome `loop_detected`, exit code 3
+  in one-shot mode). Sub-agent runs get their own counters, so a
+  child's repeats never count against the parent or a sibling.
+  7 new selftests (231 total).
 - Background shell commands (fixes #17). `run_shell` accepts
   `run_in_background` and returns a task id at once instead of blocking
   the turn, so a dev server, long build or test watcher no longer stalls
