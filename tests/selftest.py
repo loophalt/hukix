@@ -1964,6 +1964,129 @@ class TestMcp(unittest.TestCase):
                       self.servers[0].stderr_tail())
 
 
+class TestLifecycleHooks(unittest.TestCase):
+    """Lifecycle hooks (issue #71): Pre/PostToolUse, UserPromptSubmit,
+    Stop and SessionStart."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-hooks-")
+        self.out = []
+        self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
+                              print_fn=self.out.append)
+        self.log = os.path.join(self.tmp, "events.jsonl")
+        self._n = 0
+
+    def tearDown(self):
+        del la.DYNAMIC_TOOLS[:]
+        la.MCP_DISPATCH.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _hook(self, exit_code=0, stderr_text="", stdout_text=""):
+        """Write a hook script that logs its stdin JSON event, then
+        exits with the given code. Returns the shell command string."""
+        import shlex
+        self._n += 1
+        script = os.path.join(self.tmp, "hook%d.py" % self._n)
+        Path(script).write_text(
+            "import json, sys\n"
+            "event = json.load(sys.stdin)\n"
+            "with open(%r, 'a') as fh:\n"
+            "    fh.write(json.dumps(event) + '\\n')\n"
+            "if %r:\n"
+            "    sys.stderr.write(%r)\n"
+            "if %r:\n"
+            "    sys.stdout.write(%r)\n"
+            "sys.exit(%d)\n"
+            % (self.log, stderr_text, stderr_text,
+               stdout_text, stdout_text, exit_code))
+        return "%s %s" % (sys.executable, shlex.quote(script))
+
+    def _events(self):
+        if not os.path.exists(self.log):
+            return []
+        return [json.loads(line) for line in
+                Path(self.log).read_text().splitlines() if line.strip()]
+
+    def test_pre_tool_use_blocks_and_reports_reason(self):
+        self.ctx.hooks = {"PreToolUse": self._hook(
+            exit_code=2, stderr_text="rm is forbidden")}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertTrue(result.startswith(
+            "error: blocked by PreToolUse hook: rm is forbidden"), result)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "x.txt")))
+        events = self._events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["hook_event_name"], "PreToolUse")
+        self.assertEqual(events[0]["tool_name"], "write_file")
+        self.assertEqual(events[0]["tool_input"]["path"], "x.txt")
+
+    def test_pre_tool_use_allows_when_exit_zero(self):
+        self.ctx.hooks = {"PreToolUse": self._hook(exit_code=0)}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertNotIn("blocked", result)
+        self.assertEqual(Path(self.tmp, "x.txt").read_text(), "hi")
+
+    def test_post_tool_use_fires_with_response(self):
+        self.ctx.hooks = {"PostToolUse": self._hook(
+            exit_code=0, stdout_text="noted")}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertIn("[hook PostToolUse exit 0] noted", result)
+        events = self._events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["hook_event_name"], "PostToolUse")
+        self.assertEqual(events[0]["tool_name"], "write_file")
+        self.assertIn("tool_response", events[0])
+
+    def test_misbehaving_hook_never_crashes_loop(self):
+        self.ctx.hooks = {"PreToolUse": self._hook(exit_code=1),
+                          "PostToolUse": self._hook(exit_code=1)}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertEqual(Path(self.tmp, "x.txt").read_text(), "hi")
+        self.assertTrue(any("warning: PreToolUse hook failed" in line
+                            for line in self.out))
+        self.assertTrue(any("warning: PostToolUse hook failed" in line
+                            for line in self.out))
+        # warned once: a second failing call adds no second warning
+        before = len(self.out)
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "y.txt", "content": "hi"})
+        self.assertEqual(len(self.out), before)
+
+    def test_missing_hook_command_never_crashes_loop(self):
+        self.ctx.hooks = {"PreToolUse": "definitely-not-a-real-command-xyz"}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertEqual(Path(self.tmp, "x.txt").read_text(), "hi")
+
+    def test_prompt_submit_and_stop_fire_in_agent_turn(self):
+        self.ctx.hooks = {
+            "UserPromptSubmit": self._hook(exit_code=0),
+            "Stop": self._hook(exit_code=0)}
+        provider = ScriptedProvider([{"text": "done", "tool_calls": []}])
+        final = la.agent_turn(provider, self.ctx, [], "hello there",
+                              system="sys")
+        self.assertEqual(final, "done")
+        events = self._events()
+        by_name = [e["hook_event_name"] for e in events]
+        self.assertEqual(by_name, ["UserPromptSubmit", "Stop"])
+        self.assertEqual(events[0]["prompt"], "hello there")
+        self.assertEqual(events[1]["stop_reason"], "completed")
+
+    def test_unknown_hook_name_warns(self):
+        warnings, _errors = la.validate_config_data(
+            {"hooks": {"Bogus": "echo hi"}}, "test")
+        self.assertTrue(any("unknown hook name" in w for w in warnings),
+                        warnings)
+        warnings, _errors = la.validate_config_data(
+            {"hooks": {"PreToolUse": "echo hi", "after_write": "echo hi"}},
+            "test")
+        self.assertEqual(warnings, [])
+
+
 class TestSiteCheck(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nexvora-sitecheck-")
