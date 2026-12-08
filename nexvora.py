@@ -2802,8 +2802,87 @@ def _run_hook(ctx, hook_name):
         return "\n[hook %s failed: %s]" % (hook_name, e)
 
 
+# Lifecycle hooks (issue #71): config-defined commands that fire at
+# tool, prompt and session boundaries, in the style of Claude Code's
+# hook system. The command receives one JSON event on stdin:
+#   {"hook_event_name": "PreToolUse", "tool_name": ..., "tool_input": ...}
+#   {"hook_event_name": "PostToolUse", "tool_name": ..., "tool_input": ...,
+#    "tool_response": ...}
+#   {"hook_event_name": "UserPromptSubmit", "prompt": ...}
+#   {"hook_event_name": "Stop", "stop_reason": ...}
+#   {"hook_event_name": "SessionStart", "cwd": ...}
+# A PreToolUse hook that exits with HOOK_BLOCK_EXIT_CODE (2) prevents
+# the call; its stderr is shown to the model as the reason. Any other
+# non-zero exit, a timeout, or a spawn failure never blocks the call
+# and never crashes the loop: it is warned about once per session and
+# (for PostToolUse) noted on the tool result. "after_write" is the
+# older hook above and keeps its own behaviour.
+HOOK_EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop",
+               "SessionStart")
+HOOK_BLOCK_EXIT_CODE = 2
+HOOK_TIMEOUT = 60  # seconds per hook invocation
+
+
+def _warn_hook_once(ctx, event, message):
+    """Warn about a failing hook once per session (issue #71)."""
+    warned = getattr(ctx, "_hook_warned", None)
+    if warned is None:
+        warned = ctx._hook_warned = set()
+    if event in warned:
+        return
+    warned.add(event)
+    try:
+        ctx.print_fn("warning: %s hook failed (%s)" % (event, message))
+    except Exception:
+        pass
+
+
+def run_lifecycle_hook(ctx, event, payload):
+    """Run the configured command for one lifecycle event (issue #71).
+
+    Returns {"blocked": bool, "reason": str, "output": str}. "blocked"
+    is True only for a PreToolUse hook exiting with
+    HOOK_BLOCK_EXIT_CODE; "reason" is its stderr (or stdout). A hook
+    that fails any other way returns blocked False and warns once via
+    _warn_hook_once — the loop never crashes on a hook. No configured
+    command returns {"blocked": False, "reason": "", "output": ""}.
+    """
+    cmd = (ctx.hooks or {}).get(event)
+    if not cmd:
+        return {"blocked": False, "reason": "", "output": ""}
+    event_payload = dict(payload)
+    event_payload.setdefault("hook_event_name", event)
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=str(ctx.root),
+            input=json.dumps(event_payload),
+            capture_output=True, text=True, timeout=HOOK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _warn_hook_once(ctx, event, "timed out after %ds" % HOOK_TIMEOUT)
+        return {"blocked": False, "reason": "", "output": ""}
+    except Exception as e:
+        _warn_hook_once(ctx, event, str(e))
+        return {"blocked": False, "reason": "", "output": ""}
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode == HOOK_BLOCK_EXIT_CODE and event == "PreToolUse":
+        return {"blocked": True, "reason": err or out,
+                "output": out}
+    if proc.returncode != 0:
+        _warn_hook_once(ctx, event,
+                        "exit %d%s" % (proc.returncode,
+                                       (": " + err[:200]) if err else ""))
+    return {"blocked": False, "reason": "", "output": out}
+
+
 def run_tool(ctx, name, args):
     debug_log("tool", _describe_call(name, args or {}))
+    pre = run_lifecycle_hook(ctx, "PreToolUse",
+                             {"tool_name": name, "tool_input": args or {}})
+    if pre["blocked"]:
+        return ("error: blocked by PreToolUse hook: %s"
+                % (pre["reason"] or "hook exited %d"
+                   % HOOK_BLOCK_EXIT_CODE))
     if name in MCP_DISPATCH:
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
@@ -2812,31 +2891,37 @@ def run_tool(ctx, name, args):
         try:
             result = server.call(remote, args or {})
         except Exception as e:  # a dead server must never crash the loop
-            return "error: MCP call failed: %s" % e
-        if isinstance(result, str) and not result.startswith("error"):
-            # MCP output (tool results and any resource content returned
-            # through them) comes from an external server: label it.
-            return wrap_untrusted_content(name, result)
-        return result
-    fn = TOOL_FUNCS.get(name)
-    if fn is None:
-        return "error: unknown tool %s" % name
-    if ctx.plan_mode and name in WRITE_TOOLS:
-        return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
-                "writes, edits, shell commands and scaffolding unlock when the user "
-                "approves the plan (they toggle plan mode off)." % name)
-    try:
-        result = fn(ctx, **(args or {}))
-    except ToolError as e:
-        return "error: %s" % e
-    except TypeError as e:
-        return "error: bad arguments for %s: %s" % (name, e)
-    except Exception as e:  # a tool must never crash the loop
-        return "error: %s: %s" % (type(e).__name__, e)
-    if name in ("write_file", "edit_file") and not result.startswith("error"):
-        result += _run_hook(ctx, "after_write")
-    if name in UNTRUSTED_TOOLS and not result.startswith("error"):
-        result = wrap_untrusted_content(name, result)
+            result = "error: MCP call failed: %s" % e
+        else:
+            if isinstance(result, str) and not result.startswith("error"):
+                # MCP output (tool results and any resource content returned
+                # through them) comes from an external server: label it.
+                result = wrap_untrusted_content(name, result)
+    else:
+        fn = TOOL_FUNCS.get(name)
+        if fn is None:
+            return "error: unknown tool %s" % name
+        if ctx.plan_mode and name in WRITE_TOOLS:
+            return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
+                    "writes, edits, shell commands and scaffolding unlock when the user "
+                    "approves the plan (they toggle plan mode off)." % name)
+        try:
+            result = fn(ctx, **(args or {}))
+        except ToolError as e:
+            result = "error: %s" % e
+        except TypeError as e:
+            result = "error: bad arguments for %s: %s" % (name, e)
+        except Exception as e:  # a tool must never crash the loop
+            result = "error: %s: %s" % (type(e).__name__, e)
+        if name in ("write_file", "edit_file") and not result.startswith("error"):
+            result += _run_hook(ctx, "after_write")
+        if name in UNTRUSTED_TOOLS and not result.startswith("error"):
+            result = wrap_untrusted_content(name, result)
+    post = run_lifecycle_hook(ctx, "PostToolUse",
+                              {"tool_name": name, "tool_input": args or {},
+                               "tool_response": result})
+    if post["output"]:
+        result += "\n[hook PostToolUse exit 0] %s" % post["output"][:800]
     return result
 
 
@@ -4090,6 +4175,10 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     ctx.provider = provider
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
+    # Lifecycle hook (issue #71): the prompt is submitted to the model
+    # only after this fires; a failing hook warns once and never blocks
+    # the turn (only PreToolUse can block, and only a tool call).
+    run_lifecycle_hook(ctx, "UserPromptSubmit", {"prompt": user_text})
     # Conversation checkpoint for this turn (fixes #10): snapshot the
     # message state and file-checkpoint seq before the turn starts, so
     # /rewind can undo the whole turn, files included.
@@ -4170,6 +4259,11 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         ctx.print_fn("(stopped after %d steps)" % max_steps)
     if usage_in or usage_out:
         ctx.print_fn("[tokens: %d in / %d out]" % (usage_in, usage_out))
+    # Lifecycle hook (issue #71): the turn is over — completed, step
+    # cap, or malformed-call stop. Provider errors raise out of here
+    # before this point, so Stop fires only for a finished turn.
+    run_lifecycle_hook(ctx, "Stop",
+                       {"stop_reason": ctx.last_turn_outcome})
     return final_text
 
 
@@ -4590,7 +4684,12 @@ def validate_config_data(data, path=".nexvora.json"):
             error("hooks", "an object mapping hook names to command strings",
                   value)
         else:
+            known_hooks = {"after_write"} | set(HOOK_EVENTS)
             for name, command in value.items():
+                if name not in known_hooks:
+                    warnings.append(
+                        "%s: hooks.%s: unknown hook name (known: %s)"
+                        % (path, name, ", ".join(sorted(known_hooks))))
                 if not isinstance(command, str) or not command.strip():
                     error("hooks.%s" % name, "a non-empty command string",
                           command)
@@ -5134,6 +5233,9 @@ def main(argv=None):
              ", memory: " + mem_name if mem_name else "",
              ", PLAN MODE" if ctx.plan_mode else ""),
           file=sys.stderr if json_mode else sys.stdout)
+    # Lifecycle hook (issue #71): the session has started. A failing
+    # hook warns once and never blocks startup.
+    run_lifecycle_hook(ctx, "SessionStart", {"cwd": str(ctx.root)})
     messages = []
     if ns.review is not None:
         try:
