@@ -201,7 +201,10 @@ nothing — an automation is never fabricated.
 
 Sessions auto-save (`last`) and can be named; writes/edits snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
-model, shell allowlist prefixes and after-write hooks. Run
+model, shell allowlist prefixes, after-write hooks and lifecycle hooks
+(`PreToolUse` can block a call by exiting 2, `PostToolUse`,
+`UserPromptSubmit`, `Stop`, `SessionStart` — each receives a JSON event
+on stdin). Run
 `nexvora config validate` to check that file without starting a
 session; invalid values fail before provider or MCP startup. It also declares
 MCP servers (`mcp_servers`: command, env, and an optional per-call
