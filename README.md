@@ -191,7 +191,13 @@ model, shell allowlist prefixes and after-write hooks. Run
 `nexvora config validate` to check that file without starting a
 session; invalid values fail before provider or MCP startup. It also declares
 MCP servers (`mcp_servers`: command, env, and an optional per-call
-`timeout` in seconds, default 60); a crashed server is restarted once
+`timeout` in seconds, default 60). Servers connect lazily by default:
+their tool specs are registered from cached discovery
+(`~/.nexvora/mcp-tools-cache.json`) and the process only starts on the
+first call to one of its tools, so an unused or broken server costs
+nothing at launch; a server with no cached tool list connects once to
+discover and cache its tools. Set `"mcp_eager": true` (or per-server
+`"eager": true`) for fail-fast startup. A crashed server is restarted once
 automatically, and a server that crashes again is marked down and its
 tools withdrawn, with its stderr kept in a per-server temp log. Long sessions
 are protected by a context guard that trims stale tool output instead
