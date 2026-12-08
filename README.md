@@ -142,6 +142,7 @@ Authorization headers are redacted from the log.
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
+| `context_status` | Estimated context tokens used/remaining and the compaction threshold, from the same counter compaction uses; the CLI also prints a one-line context meter after each turn |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
