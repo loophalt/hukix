@@ -284,7 +284,13 @@ session; invalid values fail before provider or MCP startup. It also declares
 MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
 `url` with `transport` (`streamable-http`, default, or legacy `sse`)
 and optional `headers`; plus an optional per-call `timeout` in
-seconds, default 60); a crashed stdio server is restarted once
+seconds, default 60). A remote server behind OAuth declares an
+`oauth` block instead of a static `Authorization` header: run
+`nexvora mcp login <name>` once (authorisation-code flow with PKCE
+in your browser) and the token is kept in
+`~/.nexvora/credentials.json` — never in project config — sent as a
+Bearer header and refreshed once on a 401 before asking you to log
+in again; `nexvora mcp logout <name>` removes it. a crashed stdio server is restarted once
 automatically, and a server that crashes again is marked down and its
 tools withdrawn, with its stderr kept in a per-server temp log. A
 remote server that fails to connect or answers non-200 at startup is
@@ -312,7 +318,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 482 tests, no network or API key —
+python3 -m unittest tests.selftest   # 490 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
