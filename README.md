@@ -251,6 +251,13 @@ python3 -m unittest tests.selftest   # 235 tests, no network or API key —
                                      # real loop and tools end to end
 ```
 
+Task-success evals live in [`evals/`](evals/README.md): five small
+self-contained tasks (fix-the-bug, add-a-function, rename-across-files,
+write-a-test, follow-the-spec), each with an instruction, a fixture
+project and a checker that a no-op agent cannot pass.
+`python3 evals/run_evals.py` runs the agent against each task in a temp
+copy and reports pass/fail per task.
+
 ### Continuous integration
 
 `.github/workflows/selftest.yml` runs the full selftest on every push

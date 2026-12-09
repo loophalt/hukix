@@ -4690,5 +4690,155 @@ class TestStaleWriteProtection(unittest.TestCase):
         self.assertTrue(self.write("y", path="pkg/a.txt").startswith("wrote "))
 
 
+class TestEvalHarness(unittest.TestCase):
+    """Task-success evals (fixes #13): discovery, the no-op-fails
+    checker property for every starter task, and runner reporting
+    driven by a scripted fake agent (no provider, no network)."""
+
+    STARTER_TASKS = ["add-a-function", "fix-the-bug", "follow-the-spec",
+                     "rename-across-files", "write-a-test"]
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "run_evals", REPO_ROOT / "evals" / "run_evals.py")
+        cls.evals = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.evals)
+        cls.tasks = {t.name: t for t in cls.evals.discover_tasks()}
+
+    def solve(self, name, workdir):
+        """Apply a scripted correct solution for task `name` in workdir."""
+        workdir = Path(workdir)
+        if name == "fix-the-bug":
+            p = workdir / "calc.py"
+            p.write_text(p.read_text().replace(
+                "sum(numbers) / len(numbers) + 1",
+                "sum(numbers) / len(numbers)"))
+        elif name == "add-a-function":
+            with open(workdir / "textutils.py", "a") as f:
+                f.write(
+                    "\n\ndef word_count(text):\n"
+                    "    counts = {}\n"
+                    "    for word in re.findall(r\"[A-Za-z0-9']+\","
+                    " text.lower()):\n"
+                    "        counts[word] = counts.get(word, 0) + 1\n"
+                    "    return counts\n")
+        elif name == "rename-across-files":
+            for p in workdir.rglob("*.py"):
+                p.write_text(p.read_text().replace("hello_user",
+                                                   "greet_user"))
+        elif name == "write-a-test":
+            (workdir / "test_pricing.py").write_text(
+                "import unittest\n\n"
+                "from pricing import discount\n\n\n"
+                "class TestDiscount(unittest.TestCase):\n"
+                "    def test_normal(self):\n"
+                "        self.assertEqual(discount(200, 25), 150)\n\n"
+                "    def test_zero_percent(self):\n"
+                "        self.assertEqual(discount(80, 0), 80)\n\n"
+                "    def test_hundred_percent(self):\n"
+                "        self.assertEqual(discount(80, 100), 0)\n\n"
+                "    def test_invalid(self):\n"
+                "        with self.assertRaises(ValueError):\n"
+                "            discount(80, 101)\n")
+        elif name == "follow-the-spec":
+            (workdir / "config.py").write_text(
+                "DEFAULT_TIMEOUT = 30\n"
+                "MAX_RETRIES = 3\n\n\n"
+                "def endpoint_url(host, secure=True):\n"
+                "    host = host.strip().rstrip('/')\n"
+                "    if not host:\n"
+                "        raise ValueError('empty host')\n"
+                "    scheme = 'https' if secure else 'http'\n"
+                "    return '%s://%s/api/v1' % (scheme, host)\n")
+        else:  # pragma: no cover - guards against a renamed task
+            raise AssertionError("no scripted solution for %s" % name)
+
+    def fresh_copy(self, task):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        workdir = Path(tmp.name) / "project"
+        shutil.copytree(task.fixture_dir, workdir)
+        return workdir
+
+    def test_discovers_five_starter_tasks(self):
+        self.assertEqual(sorted(self.tasks), self.STARTER_TASKS)
+        for task in self.tasks.values():
+            self.assertTrue(task.instruction(), task.name)
+            self.assertTrue(task.checker.is_file(), task.name)
+            self.assertTrue(any(task.fixture_dir.iterdir()), task.name)
+
+    def test_every_checker_fails_on_untouched_fixture(self):
+        # The rename lesson, applied to all tasks: a no-op agent must
+        # never score a pass.
+        for name in self.STARTER_TASKS:
+            task = self.tasks[name]
+            passed, output = self.evals.run_checker(
+                task, self.fresh_copy(task))
+            self.assertFalse(passed,
+                             "%s checker passed on untouched fixture: %s"
+                             % (name, output))
+
+    def test_every_checker_passes_on_solved_fixture(self):
+        for name in self.STARTER_TASKS:
+            task = self.tasks[name]
+            workdir = self.fresh_copy(task)
+            self.solve(name, workdir)
+            passed, output = self.evals.run_checker(task, workdir)
+            self.assertTrue(passed, "%s checker failed on solved "
+                            "fixture: %s" % (name, output))
+
+    def fake_agent(self, script_body):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = Path(tmp.name) / "fake_agent.py"
+        script.write_text(script_body)
+        return [sys.executable, str(script), "{workdir}", "{instruction}"]
+
+    def test_runner_reports_pass_with_solving_fake_agent(self):
+        agent = self.fake_agent(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "p = Path(sys.argv[1]) / 'calc.py'\n"
+            "p.write_text(p.read_text().replace(' + 1', ''))\n")
+        lines = []
+        results = self.evals.run_evals(
+            [self.tasks["fix-the-bug"]], agent_cmd=agent,
+            print_fn=lines.append)
+        self.assertEqual([r["passed"] for r in results], [True])
+        self.assertTrue(lines[0].startswith("PASS fix-the-bug"), lines)
+        self.assertEqual(lines[-1], "1/1 tasks passed")
+
+    def test_runner_reports_fail_for_noop_agent(self):
+        agent = self.fake_agent("import sys\nsys.exit(0)\n")
+        lines = []
+        results = self.evals.run_evals(
+            [self.tasks["rename-across-files"]], agent_cmd=agent,
+            print_fn=lines.append)
+        self.assertEqual([r["passed"] for r in results], [False])
+        self.assertIn("hello_user", results[0]["reason"])
+        self.assertTrue(lines[0].startswith("FAIL rename-across-files"),
+                        lines)
+        self.assertEqual(lines[-1], "0/1 tasks passed")
+
+    def test_runner_exit_codes_and_list(self):
+        noop = self.fake_agent("import sys\nsys.exit(0)\n")
+        import shlex
+        template = " ".join(shlex.quote(a) for a in noop)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = self.evals.main(["--list"])
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(out.getvalue().split()),
+                         self.STARTER_TASKS)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = self.evals.main(["--task", "fix-the-bug",
+                                    "--agent-cmd", template])
+        self.assertEqual(code, 1)  # no-op agent fails the checker
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = self.evals.main(["--task", "no-such-task"])
+        self.assertEqual(code, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
