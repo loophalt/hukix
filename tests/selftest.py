@@ -3839,6 +3839,277 @@ class TestMcp(unittest.TestCase):
                     "expected %r in errors %r" % (message, errors))
 
 
+
+class TestMcpOAuth(unittest.TestCase):
+    """MCP OAuth (issue #64): login flow, credential store, Bearer
+    header injection, one refresh on 401, logout."""
+
+    OAUTH = {"client_id": "client-1",
+             "authorization_url": "https://auth.example.com/authorize",
+             "token_url": "https://auth.example.com/token",
+             "scope": "mcp"}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-mcp-oauth-")
+        self.creds = os.path.join(self.tmp, "credentials.json")
+        self.out = []
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _store(self, record, name="remote"):
+        la._store_mcp_oauth_token(name, record, self.creds)
+
+    def _fake_response(self, payload, status=200):
+        body = json.dumps(payload).encode("utf-8")
+
+        class Resp:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *args):
+                return False
+
+            def read(self_inner):
+                return body
+
+        resp = Resp()
+        resp.status = status
+        resp.headers = Message()
+        resp.headers["Content-Type"] = "application/json"
+        return resp
+
+    def test_login_flow_stores_token_with_pkce(self):
+        import base64
+        import urllib.parse
+        import urllib.request
+        seen = {}
+
+        def fake_token_endpoint(req, timeout=None):
+            seen["form"] = urllib.parse.parse_qs(
+                req.data.decode("utf-8"))
+            return self._fake_response(
+                {"access_token": "tok-1", "refresh_token": "ref-1",
+                 "token_type": "Bearer", "expires_in": 3600})
+
+        def fake_browser(auth_url):
+            seen["auth_url"] = auth_url
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(auth_url).query)
+            seen["query"] = query
+            redirect = query["redirect_uri"][0]
+            callback = "%s?code=code-1&state=%s" % (
+                redirect, query["state"][0])
+            # A real browser redirects asynchronously; do the same.
+            def visit():
+                with urllib.request.urlopen(callback, timeout=5) as resp:
+                    resp.read()
+            threading.Thread(target=visit, daemon=True).start()
+
+        record = la.mcp_oauth_login(
+            "remote", {"url": "https://mcp.example.com/mcp",
+                       "oauth": dict(self.OAUTH)},
+            credentials_path=self.creds, open_browser=fake_browser,
+            print_fn=self.out.append, urlopen=fake_token_endpoint)
+        self.assertEqual(record["access_token"], "tok-1")
+        # Stored in the credential store, readable back, owner-only.
+        stored = la._get_mcp_oauth_token("remote", self.creds)
+        self.assertEqual(stored["refresh_token"], "ref-1")
+        self.assertGreater(stored["expires_at"], time.time())
+        if os.name == "posix":
+            self.assertEqual(
+                os.stat(self.creds).st_mode & 0o777, 0o600)
+        # Authorisation request: code flow + PKCE S256 + state + scope.
+        query = seen["query"]
+        self.assertEqual(query["response_type"], ["code"])
+        self.assertEqual(query["client_id"], ["client-1"])
+        self.assertEqual(query["scope"], ["mcp"])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertTrue(query["state"][0])
+        # Token exchange proves the verifier matches the challenge.
+        form = seen["form"]
+        self.assertEqual(form["grant_type"], ["authorization_code"])
+        self.assertEqual(form["code"], ["code-1"])
+        digest = hashlib.sha256(
+            form["code_verifier"][0].encode("ascii")).digest()
+        challenge = base64.urlsafe_b64encode(digest).decode(
+            "ascii").rstrip("=")
+        self.assertEqual(challenge, query["code_challenge"][0])
+        self.assertNotIn("tok-1", "\n".join(self.out))
+
+    def test_login_state_mismatch_aborts(self):
+        import urllib.parse
+        import urllib.request
+
+        def fake_browser(auth_url):
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(auth_url).query)
+            callback = "%s?code=code-1&state=wrong" % (
+                query["redirect_uri"][0])
+            def visit():
+                with urllib.request.urlopen(callback, timeout=5) as resp:
+                    resp.read()
+            threading.Thread(target=visit, daemon=True).start()
+
+        with self.assertRaises(la.ToolError) as caught:
+            la.mcp_oauth_login(
+                "remote", {"oauth": dict(self.OAUTH)},
+                credentials_path=self.creds, open_browser=fake_browser,
+                print_fn=self.out.append,
+                urlopen=lambda req, timeout=None: self.fail(
+                    "token endpoint must not be called"))
+        self.assertIn("state mismatch", str(caught.exception))
+        self.assertIsNone(la._get_mcp_oauth_token("remote", self.creds))
+
+    def test_bearer_header_injected_from_store(self):
+        self._store({"access_token": "tok-9", "token_type": "Bearer"})
+        srv = la.McpHttpServer("remote", "https://mcp.example.com/mcp",
+                               oauth=dict(self.OAUTH),
+                               credentials_path=self.creds)
+        self.assertEqual(srv._http_headers()["Authorization"],
+                         "Bearer tok-9")
+        # An explicit Authorization header in config wins.
+        srv2 = la.McpHttpServer(
+            "remote", "https://mcp.example.com/mcp",
+            headers={"Authorization": "Bearer explicit"},
+            oauth=dict(self.OAUTH), credentials_path=self.creds)
+        self.assertEqual(srv2._http_headers()["Authorization"],
+                         "Bearer explicit")
+        # No oauth configured: no header invented.
+        srv3 = la.McpHttpServer("remote", "https://mcp.example.com/mcp")
+        self.assertNotIn("Authorization", srv3._http_headers())
+
+    def _http_error(self, url, code, body=b"nope"):
+        return urllib.error.HTTPError(url, code, "err", Message(),
+                                      io.BytesIO(body))
+
+    def test_401_refreshes_once_and_retries(self):
+        self._store({"access_token": "old-tok",
+                     "refresh_token": "ref-old",
+                     "token_type": "Bearer"})
+        calls = {"token": 0, "mcp_auth": []}
+
+        def fake_urlopen(req, timeout=None):
+            if req.full_url == self.OAUTH["token_url"]:
+                calls["token"] += 1
+                import urllib.parse
+                form = urllib.parse.parse_qs(req.data.decode("utf-8"))
+                self.assertEqual(form["grant_type"], ["refresh_token"])
+                self.assertEqual(form["refresh_token"], ["ref-old"])
+                return self._fake_response(
+                    {"access_token": "new-tok", "token_type": "Bearer",
+                     "expires_in": 3600})
+            auth = req.get_header("Authorization")
+            calls["mcp_auth"].append(auth)
+            if auth != "Bearer new-tok":
+                raise self._http_error(req.full_url, 401, b"expired")
+            payload = json.loads(req.data.decode("utf-8"))
+            if payload.get("id") is None:
+                return self._fake_response({}, status=202)
+            result = ({"tools": []} if payload["method"] == "tools/list"
+                      else {"protocolVersion": "2024-11-05"})
+            return self._fake_response(
+                {"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+        srv = la.McpHttpServer("remote", "https://mcp.example.com/mcp",
+                               oauth=dict(self.OAUTH),
+                               credentials_path=self.creds)
+        with patch.object(la.urllib.request, "urlopen", fake_urlopen):
+            tools = srv.connect()
+        self.assertEqual(tools, [])
+        self.assertEqual(calls["token"], 1)  # exactly one refresh
+        self.assertEqual(calls["mcp_auth"][0], "Bearer old-tok")
+        self.assertTrue(all(a == "Bearer new-tok"
+                            for a in calls["mcp_auth"][1:]))
+        stored = la._get_mcp_oauth_token("remote", self.creds)
+        self.assertEqual(stored["access_token"], "new-tok")
+        # Refresh token kept when the provider does not rotate it.
+        self.assertEqual(stored["refresh_token"], "ref-old")
+
+    def test_401_refresh_failure_says_login_again(self):
+        self._store({"access_token": "old-tok",
+                     "refresh_token": "ref-bad",
+                     "token_type": "Bearer"})
+        calls = {"token": 0, "mcp": 0}
+
+        def fake_urlopen(req, timeout=None):
+            if req.full_url == self.OAUTH["token_url"]:
+                calls["token"] += 1
+                raise self._http_error(req.full_url, 400, b"invalid_grant")
+            calls["mcp"] += 1
+            raise self._http_error(req.full_url, 401, b"expired")
+
+        srv = la.McpHttpServer("remote", "https://mcp.example.com/mcp",
+                               oauth=dict(self.OAUTH),
+                               credentials_path=self.creds)
+        with patch.object(la.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(la.ToolError) as caught:
+                srv.connect()
+        self.assertIn("nexvora mcp login remote", str(caught.exception))
+        self.assertIn("again", str(caught.exception))
+        self.assertEqual(calls, {"token": 1, "mcp": 1})
+
+    def test_logout_removes_stored_token(self):
+        self._store({"access_token": "tok-1"})
+        self.assertTrue(la.mcp_oauth_logout("remote", self.creds))
+        self.assertIsNone(la._get_mcp_oauth_token("remote", self.creds))
+        self.assertFalse(la.mcp_oauth_logout("remote", self.creds))
+
+    def test_mcp_auth_command(self):
+        Path(self.tmp, ".nexvora.json").write_text(json.dumps(
+            {"mcp_servers": {
+                "remote": {"url": "https://mcp.example.com/mcp",
+                           "oauth": dict(self.OAUTH)},
+                "plain": {"url": "https://mcp.example.com/mcp"}}}),
+            encoding="utf-8")
+        with patch.dict(os.environ,
+                        {"NEXVORA_CREDENTIALS_FILE": self.creds}):
+            self._store({"access_token": "tok-1"})
+            code = la.run_mcp_auth_command(
+                "logout", "remote", cwd=self.tmp,
+                print_fn=self.out.append)
+            self.assertEqual(code, 0)
+            self.assertIsNone(la._get_mcp_oauth_token("remote", self.creds))
+            self.assertEqual(la.run_mcp_auth_command(
+                "login", "missing", cwd=self.tmp,
+                print_fn=self.out.append), 2)
+            self.assertEqual(la.run_mcp_auth_command(
+                "login", "plain", cwd=self.tmp,
+                print_fn=self.out.append), 2)
+        self.assertTrue(any("logged out" in line for line in self.out))
+
+    def test_oauth_config_validation(self):
+        base = {"url": "https://mcp.example.com/mcp"}
+        cases = [
+            (dict(base, oauth={"client_id": "x"}),
+             "mcp_servers.r.oauth.authorization_url: expected"),
+            (dict(base, oauth=dict(self.OAUTH,
+                                   token_url="ftp://example.com/token")),
+             "mcp_servers.r.oauth.token_url: expected an http(s) URL"),
+            (dict(base, oauth=dict(self.OAUTH,
+                                   client_secret_env="not a name")),
+             "mcp_servers.r.oauth.client_secret_env: expected"),
+            (dict(base, oauth=dict(self.OAUTH, redirect_port=99999)),
+             "mcp_servers.r.oauth.redirect_port: expected"),
+            (dict(base, oauth=dict(self.OAUTH),
+                  headers={"Authorization": "Bearer x"}),
+             "oauth and an Authorization header are mutually exclusive"),
+            ({"command": ["x"], "oauth": dict(self.OAUTH)},
+             "mcp_servers.r.oauth: expected oauth only applies"),
+        ]
+        for server, message in cases:
+            with self.subTest(server=server):
+                _warnings, errors = la.validate_config_data(
+                    {"mcp_servers": {"r": server}}, "test")
+                self.assertTrue(
+                    any(message in e for e in errors),
+                    "expected %r in errors %r" % (message, errors))
+        _warnings, errors = la.validate_config_data(
+            {"mcp_servers": {"r": dict(base, oauth=dict(self.OAUTH))}},
+            "test")
+        self.assertEqual(errors, [])
+
+
 class TestLifecycleHooks(unittest.TestCase):
     """Lifecycle hooks (issue #71): Pre/PostToolUse, UserPromptSubmit,
     Stop and SessionStart."""
@@ -7141,7 +7412,7 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["nexvora", ""], 1),
-            ["completions", "config", "doctor", "sessions"])
+            ["completions", "config", "doctor", "mcp", "sessions"])
         self.assertEqual(
             self._bash_complete(["nexvora", "--provider", ""], 2),
             sorted(la.CONFIG_PROVIDERS))
