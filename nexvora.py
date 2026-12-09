@@ -264,6 +264,27 @@ TOOL_SPECS = [
         "required": ["src", "dst"],
     },
     {
+        "name": "apply_patch",
+        "description": ("Apply one structured patch document covering several files "
+                        "atomically: all files change or none do. Format:\n"
+                        "*** Begin Patch\n"
+                        "*** Add File: path/to/new.py\n+line\n"
+                        "*** Update File: path/to/existing.py\n@@\n context\n-old\n+new\n"
+                        "*** Delete File: path/to/gone.py\n"
+                        "*** End Patch\n"
+                        "Update hunks start with @@ and their lines are prefixed "
+                        "' ' (context), '-' (remove) or '+' (add); context and "
+                        "removed lines must match the file exactly. Read files "
+                        "before updating or deleting them (prior-read rule). A "
+                        "malformed patch or a context mismatch returns a precise "
+                        "error naming the file and hunk, and writes nothing. "
+                        "Every touched file is checkpointed, so /undo works."),
+        "properties": {
+            "patch": {"type": "string", "description": "The patch document, in the format described above"},
+        },
+        "required": ["patch"],
+    },
+    {
         "name": "list_files",
         "description": ("List the files in a project directory (recursive, skipping .git, node_modules, "
                         "__pycache__ and other noise). Respects .gitignore by default. "
@@ -1393,6 +1414,243 @@ def tool_move_file(ctx, src, dst):
     ctx.forget_read(src_p)
     ctx.forget_read(dst_p)
     return "moved %s to %s (undo moves it back)" % (src, dst)
+
+
+# --------------------------------------------------------------------------
+# apply_patch (issue #16): structured multi-file patches, atomically
+#
+# edit_file's exact-string replacement is fragile for multi-file
+# changes: many calls, and one mismatched string fails a step halfway
+# through. apply_patch takes one Codex-style patch document:
+#
+#   *** Begin Patch
+#   *** Add File: path/to/new.py
+#   +line
+#   *** Update File: path/to/existing.py
+#   @@
+#    context
+#   -old
+#   +new
+#   *** Delete File: path/to/gone.py
+#   *** End Patch
+#
+# The whole document is parsed and every hunk is validated against the
+# current files before anything is written, so a malformed patch or a
+# context mismatch changes nothing and the error names the file and
+# hunk. Each touched file goes through ctx.checkpoint first, so /undo
+# restores it. Updating or deleting a file needs a prior read, exactly
+# like edit_file (issue #23).
+# --------------------------------------------------------------------------
+
+
+def _parse_patch(patch):
+    """Patch document -> [{action, path, lines|hunks}, ...].
+
+    Raises ToolError with the file (and hunk, for update lines) named
+    on any malformed input; nothing is touched here.
+    """
+    if not isinstance(patch, str) or not patch.strip():
+        raise ToolError("apply_patch needs a non-empty patch document")
+    lines = patch.splitlines()
+    # Tolerate leading/trailing blank lines around the document.
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines or lines[0].strip() != "*** Begin Patch":
+        raise ToolError("malformed patch: first line must be "
+                        "'*** Begin Patch'")
+    if lines[-1].strip() != "*** End Patch":
+        raise ToolError("malformed patch: last line must be "
+                        "'*** End Patch'")
+    entries = []
+    seen = set()
+    i = 1
+    end = len(lines) - 1
+    while i < end:
+        header = lines[i].strip()
+        action = None
+        for prefix, name in (("*** Add File: ", "add"),
+                             ("*** Update File: ", "update"),
+                             ("*** Delete File: ", "delete")):
+            if header.startswith(prefix):
+                action = name
+                path = header[len(prefix):].strip()
+                break
+        if action is None:
+            raise ToolError("malformed patch: expected '*** Add File: ', "
+                            "'*** Update File: ' or '*** Delete File: ', "
+                            "got %r" % lines[i])
+        if not path:
+            raise ToolError("malformed patch: %s file header has no path"
+                            % action)
+        if path in seen:
+            raise ToolError("malformed patch: %s appears twice; combine "
+                            "its changes into one entry" % path)
+        seen.add(path)
+        i += 1
+        body = []
+        while i < end and not lines[i].startswith("*** "):
+            body.append(lines[i])
+            i += 1
+        if action == "add":
+            content = []
+            for line in body:
+                if not line.startswith("+"):
+                    raise ToolError(
+                        "malformed patch: %s (add): every line must start "
+                        "with '+', got %r" % (path, line))
+                content.append(line[1:])
+            entries.append({"action": action, "path": path,
+                            "lines": content})
+        elif action == "delete":
+            if body:
+                raise ToolError("malformed patch: %s (delete): a delete "
+                                "entry takes no content lines" % path)
+            entries.append({"action": action, "path": path})
+        else:
+            hunks = []
+            current = None
+            for line in body:
+                if line.startswith("@@"):
+                    current = []
+                    hunks.append(current)
+                    continue
+                if current is None:
+                    raise ToolError(
+                        "malformed patch: %s hunk %d: update lines must "
+                        "follow an '@@' hunk header" % (path, len(hunks) + 1))
+                if line == "":
+                    current.append((" ", ""))
+                elif line[0] in " +-":
+                    current.append((line[0], line[1:]))
+                elif line.startswith("\\"):
+                    continue  # "\\ No newline at end of file"
+                else:
+                    raise ToolError(
+                        "malformed patch: %s hunk %d: lines must start "
+                        "with ' ', '-' or '+', got %r"
+                        % (path, len(hunks), line))
+            if not hunks or any(not hunk for hunk in hunks):
+                raise ToolError("malformed patch: %s (update): needs at "
+                                "least one non-empty '@@' hunk" % path)
+            entries.append({"action": action, "path": path,
+                            "hunks": hunks})
+    if not entries:
+        raise ToolError("malformed patch: no file entries between "
+                        "'*** Begin Patch' and '*** End Patch'")
+    return entries
+
+
+def _apply_hunks(path, text, hunks):
+    """Apply update hunks to `text`, returning the new text.
+
+    Each hunk's context+removed lines must match exactly once at or
+    after the previous hunk; a mismatch or an ambiguous match raises
+    ToolError naming the file and hunk, before anything is written.
+    """
+    lines = text.splitlines()
+    cursor = 0
+    for number, hunk in enumerate(hunks, 1):
+        old = [content for tag, content in hunk if tag in " -"]
+        new = [content for tag, content in hunk if tag in " +"]
+        if not old:
+            raise ToolError("malformed patch: %s hunk %d has no context "
+                            "or removed lines to anchor on"
+                            % (path, number))
+        matches = [start for start in range(cursor, len(lines) - len(old) + 1)
+                   if lines[start:start + len(old)] == old]
+        if not matches:
+            raise ToolError(
+                "patch does not apply: %s hunk %d: context not found "
+                "(first line: %r) — re-read the file and rebuild the patch"
+                % (path, number, old[0]))
+        if len(matches) > 1:
+            raise ToolError(
+                "patch does not apply: %s hunk %d: context matches %d "
+                "places (lines %s) — add more context to make it unique"
+                % (path, number, len(matches),
+                   ", ".join(str(m + 1) for m in matches[:10])))
+        start = matches[0]
+        lines[start:start + len(old)] = new
+        cursor = start + len(new)
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def tool_apply_patch(ctx, patch):
+    """Apply a structured multi-file patch atomically (issue #16)."""
+    entries = _parse_patch(patch)
+    # Validate everything and compute the new state first: a patch
+    # that fails anywhere writes nothing.
+    plan = []  # (entry, resolved path, new text or None for delete)
+    for entry in entries:
+        path = entry["path"]
+        p = _resolve(ctx, path)
+        if p == ctx.root or p.is_dir():
+            raise ToolError("apply_patch: %s is a directory" % path)
+        if entry["action"] == "add":
+            if p.exists():
+                raise ToolError("patch does not apply: %s (add) already "
+                                "exists" % path)
+            content = "\n".join(entry["lines"])
+            if entry["lines"]:
+                content += "\n"
+            plan.append((entry, p, content))
+        elif entry["action"] == "delete":
+            if not p.is_file():
+                raise ToolError("patch does not apply: %s (delete) does "
+                                "not exist" % path)
+            ctx.check_prior_read(p, path)
+            plan.append((entry, p, None))
+        else:
+            if not p.is_file():
+                raise ToolError("patch does not apply: %s (update) does "
+                                "not exist" % path)
+            ctx.check_prior_read(p, path)
+            try:
+                text = p.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                raise ToolError("apply_patch: %s is not UTF-8 text; use "
+                                "edit_file for it" % path)
+            plan.append((entry, p, _apply_hunks(path, text,
+                                                entry["hunks"])))
+    # Snapshot originals so a write failure mid-apply rolls back, then
+    # checkpoint every touched file for /undo before changing it.
+    originals = {}
+    for _entry, p, _content in plan:
+        originals[str(p)] = p.read_bytes() if p.is_file() else None
+    checkpoint_count = len(ctx.checkpoints)
+    try:
+        for entry, p, content in plan:
+            ctx.checkpoint(p)
+            if content is None:
+                p.unlink()
+                ctx.forget_read(p)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_text(p, content)
+                ctx.note_read(p, ctx._file_stamp(
+                    p, hashlib.sha256(content.encode("utf-8")).hexdigest()))
+    except OSError as e:
+        for _entry, p, _content in plan:
+            old = originals[str(p)]
+            try:
+                if old is None:
+                    if p.is_file():
+                        p.unlink()
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(old)
+            except OSError:
+                pass
+            ctx.forget_read(p)
+        del ctx.checkpoints[checkpoint_count:]
+        raise ToolError("apply_patch failed while writing (%s); all "
+                        "files were rolled back" % e)
+    summary = ", ".join("%s %s" % (entry["action"], entry["path"])
+                        for entry, _p, _c in plan)
+    return "applied patch (%d file%s): %s" % (
+        len(plan), "" if len(plan) == 1 else "s", summary)
 
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
@@ -3381,6 +3639,7 @@ TOOL_FUNCS = {
     "edit_file": tool_edit_file,
     "delete_file": tool_delete_file,
     "move_file": tool_move_file,
+    "apply_patch": tool_apply_patch,
     "list_files": tool_list_files,
     "grep": tool_grep,
     "run_shell": tool_run_shell,
@@ -3404,7 +3663,8 @@ TOOL_FUNCS = {
     "remove_automation": tool_remove_automation,
 }
 
-WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "run_shell",
+WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file",
+               "apply_patch", "run_shell",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation"}
 
@@ -3576,7 +3836,7 @@ def run_tool(ctx, name, args):
             result = "error: %s: %s" % (type(e).__name__, e)
         finally:
             ctx.auto_yes = saved_auto_yes
-        if name in ("write_file", "edit_file") and not result.startswith("error"):
+        if name in ("write_file", "edit_file", "apply_patch") and not result.startswith("error"):
             result += _run_hook(ctx, "after_write")
         if name in UNTRUSTED_TOOLS and not result.startswith("error"):
             result = wrap_untrusted_content(name, result)
