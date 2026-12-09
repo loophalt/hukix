@@ -266,6 +266,36 @@ undoes the file changes made after it, and saves the rewound state
 as a new `fork-<id>-<timestamp>` session — continue from there with
 `--resume fork-<id>-<timestamp>`. The original session is untouched.
 
+## Run reports
+
+If a run ends abnormally — step cap, provider outage, crash,
+malformed-call stop, or Ctrl-C — Hukix writes a run report next to
+the session (`~/.nexvora/sessions/<name>.run-report.json`) with the
+task, the stop reason, the files changed in the session with a diff
+summary (created / modified / deleted / moved, with added and removed
+line counts), and the last known todo state, and saves the transcript
+so far with the session. The next `--resume` / `--continue` (or
+`/resume` in the REPL) surfaces it before the new turn starts:
+
+```
+Last run ended abnormally (step_cap) — run report available: /home/you/.nexvora/sessions/last.run-report.json
+Task: rewrite the thing
+Files changed: hello.txt (modified)
+Still to do: finish the thing [in_progress]
+```
+
+A provisional report (`stop_reason: "in_progress"`) is written
+before the turn runs and refreshed after every tool step, so even a
+SIGKILL mid-turn — which no handler can observe — leaves a report
+behind with the last known state. Normal completions write no
+failure report (and clear a stale one). Files changed outside the
+file tools (for example by a shell command) are not checkpointed and
+do not appear in the report; the file list is the session's net
+change via its file checkpoints. Secrets are redacted from the
+report the same way they are from saved sessions. In `--json` mode
+the report path is reported as the `run_report` field (`null` when
+no report was written).
+
 ## Exit codes (one-shot mode)
 
 Exit status is part of the CLI contract: shell scripts and CI must be able
@@ -290,12 +320,14 @@ can gate scripts.
 nothing else, so it is safe to parse in scripts:
 
 ```json
-{"outcome": "completed", "exit_code": 0, "text": "Done — added the login form."}
+{"outcome": "completed", "exit_code": 0, "text": "Done — added the login form.", "run_report": null}
 ```
 
 The `outcome` field carries the same value as the exit-code table above
 (`completed`, `provider_error`, `step_cap`, `interrupted`); `exit_code`
 is the matching numeric code and `text` is the agent's final message
-(empty when the run failed before producing one). Human-readable output
+(empty when the run failed before producing one). `run_report` is the
+path of the run report written for an abnormal ending (see Run reports
+above), or `null` when the run completed normally. Human-readable output
 (the banner, the agent's working notes, error messages) goes to stderr
 in this mode.
