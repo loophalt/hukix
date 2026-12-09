@@ -1045,7 +1045,9 @@ class TestReplCommands(unittest.TestCase):
 
     def test_doctor_reports_provider_and_links_guide(self):
         secret = "gsk-doctor-secret-value"
-        with patch.dict(os.environ, {"GROQ_API_KEY": secret}):
+        with patch.dict(os.environ, {"GROQ_API_KEY": secret}), \
+             patch.object(urllib.request, "urlopen",
+                          lambda req, timeout=None: _FakeResponse()):
             self.session.provider = la.make_provider("groq")
             result, out = self._run("/doctor")
         self.assertTrue(result)
@@ -1087,6 +1089,221 @@ class TestReplCommands(unittest.TestCase):
         self.assertTrue(self.ctx.plan_mode)
         self._run("/plan")
         self.assertFalse(self.ctx.plan_mode)
+
+class TestDoctor(unittest.TestCase):
+    # Issue #47: /doctor checklist + `nexvora doctor` CLI. The
+    # endpoint probe is always faked here — the suite runs with no
+    # network — and the scanner check is pointed at a fixture file.
+    SECRET = "groq-key-9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.scanner = self.root / "loophalt.py"
+        self.scanner.write_text("# fixture scanner\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _urlopen_ok(self, status=200):
+        def fake(req, timeout=None):
+            resp = _FakeResponse()
+            resp.status = status
+            return resp
+        return fake
+
+    def _urlopen_fail(self):
+        def fake(req, timeout=None):
+            raise urllib.error.URLError("connection refused")
+        return fake
+
+    def _write_config(self, config):
+        text = config if isinstance(config, str) else json.dumps(config)
+        (self.root / ".nexvora.json").write_text(text, encoding="utf-8")
+
+    def _run_doctor(self, config=None, provider=None, provider_error=None,
+                    urlopen=None):
+        if config is not None:
+            self._write_config(config)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+             patch.dict(os.environ,
+                        {"LOOPHALT_SCANNER": str(self.scanner)}):
+            rc = la.run_doctor(self.root, provider=provider,
+                               provider_error=provider_error,
+                               urlopen=urlopen)
+        return rc, out.getvalue()
+
+    def _groq_provider(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": self.SECRET}):
+            return la.make_provider("groq")
+
+    def test_all_checks_pass(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": self.SECRET}):
+            rc, out = self._run_doctor(
+                config={"provider": "groq"},
+                provider=self._groq_provider(),
+                urlopen=self._urlopen_ok())
+        self.assertEqual(rc, 0)
+        self.assertIn("[ok] Config: valid:", out)
+        self.assertIn("[ok] Provider: groq — Model: openai/gpt-oss-120b",
+                      out)
+        self.assertIn("[ok] API key: GROQ_API_KEY set", out)
+        self.assertIn("[ok] Endpoint: https://api.groq.com/openai/v1 — "
+                      "reachable (HTTP 200)", out)
+        self.assertIn("[ok] MCP servers: none configured", out)
+        self.assertIn("[ok] Scanner: %s" % self.scanner, out)
+        self.assertIn("doctor: all checks passed", out)
+        self.assertNotIn(self.SECRET, out)
+
+    def test_malformed_config_fails(self):
+        rc, out = self._run_doctor(
+            config="{not json",
+            provider=self._groq_provider(),
+            urlopen=self._urlopen_ok())
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] Config:", out)
+        self.assertIn("fix:", out)
+        self.assertIn("config validate", out)
+
+    def test_missing_provider_fails_with_fix(self):
+        rc, out = self._run_doctor(
+            provider=None, provider_error="GROQ_API_KEY is not set",
+            urlopen=self._urlopen_ok())
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] Provider: GROQ_API_KEY is not set", out)
+        self.assertIn("fix:", out)
+        self.assertIn("docs/providers.md", out)
+
+    def test_endpoint_unreachable_fails(self):
+        rc, out = self._run_doctor(
+            config={"provider": "groq"},
+            provider=self._groq_provider(),
+            urlopen=self._urlopen_fail())
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] Endpoint: https://api.groq.com/openai/v1 — "
+                      "unreachable:", out)
+        self.assertIn("fix:", out)
+
+    def test_http_error_counts_as_reachable(self):
+        def fail_404(req, timeout=None):
+            raise urllib.error.HTTPError(
+                "https://api.groq.com/openai/v1", 404, "not found",
+                Message(), io.BytesIO(b"{}"))
+        rc, out = self._run_doctor(
+            config={"provider": "groq"},
+            provider=self._groq_provider(),
+            urlopen=fail_404)
+        self.assertEqual(rc, 0)
+        self.assertIn("[ok] Endpoint: https://api.groq.com/openai/v1 — "
+                      "reachable (HTTP 404)", out)
+
+    def test_local_provider_needs_no_key(self):
+        provider = la.make_provider("ollama")
+        rc, out = self._run_doctor(
+            config={"provider": "ollama"}, provider=provider,
+            urlopen=self._urlopen_ok())
+        self.assertEqual(rc, 0)
+        self.assertIn("[ok] API key: not needed (local provider)", out)
+        self.assertIn("[ok] Endpoint: http://localhost:11434/v1 — "
+                      "reachable (HTTP 200)", out)
+
+    def test_mcp_command_found_and_missing(self):
+        rc, out = self._run_doctor(
+            config={"provider": "groq",
+                    "mcp_servers": {"docs": {"command": ["python3"]}}},
+            provider=self._groq_provider(),
+            urlopen=self._urlopen_ok())
+        self.assertEqual(rc, 0)
+        self.assertIn("[ok] MCP 'docs': command 'python3' found", out)
+        rc, out = self._run_doctor(
+            config={"provider": "groq",
+                    "mcp_servers": {"docs": {"command":
+                                              ["definitely-not-a-real-binary-xyz"]}}},
+            provider=self._groq_provider(),
+            urlopen=self._urlopen_ok())
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] MCP 'docs': command "
+                      "'definitely-not-a-real-binary-xyz' not found", out)
+        self.assertIn("fix:", out)
+
+    def test_mcp_remote_url_probed(self):
+        rc, out = self._run_doctor(
+            config={"provider": "groq",
+                    "mcp_servers": {"remote": {"url":
+                                                "https://example.test/mcp"}}},
+            provider=self._groq_provider(),
+            urlopen=self._urlopen_ok())
+        self.assertEqual(rc, 0)
+        self.assertIn("[ok] MCP 'remote': https://example.test/mcp "
+                      "reachable (HTTP 200)", out)
+        rc, out = self._run_doctor(
+            config={"provider": "groq",
+                    "mcp_servers": {"remote": {"url":
+                                                "https://example.test/mcp"}}},
+            provider=self._groq_provider(),
+            urlopen=self._urlopen_fail())
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] MCP 'remote': https://example.test/mcp "
+                      "unreachable:", out)
+
+    def test_scanner_missing_fails(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+             patch.dict(os.environ, {}, clear=False), \
+             patch.object(la.shutil, "which", return_value=None):
+            os.environ.pop("LOOPHALT_SCANNER", None)
+            rc = la.run_doctor(self.root,
+                               provider=self._groq_provider(),
+                               urlopen=self._urlopen_ok())
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] Scanner: Loophalt scanner not found",
+                      out.getvalue())
+        self.assertIn("pip install loophalt", out.getvalue())
+
+    def test_cli_exit_codes(self):
+        self._write_config({"provider": "groq"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+             patch.dict(os.environ, {"GROQ_API_KEY": self.SECRET,
+                                     "LOOPHALT_SCANNER": str(self.scanner)}), \
+             patch.object(urllib.request, "urlopen",
+                          self._urlopen_ok()):
+            rc = la.main(["doctor", "--cwd", str(self.root)])
+        self.assertEqual(rc, 0)
+        self.assertIn("doctor: all checks passed", out.getvalue())
+        self._write_config("{not json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+             patch.dict(os.environ, {"GROQ_API_KEY": self.SECRET,
+                                     "LOOPHALT_SCANNER": str(self.scanner)}), \
+             patch.object(urllib.request, "urlopen",
+                          self._urlopen_ok()):
+            rc = la.main(["doctor", "--cwd", str(self.root)])
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] Config:", out.getvalue())
+
+    def test_cli_missing_credentials_fails(self):
+        # anthropic has no connected-account fallback in make_provider,
+        # so a missing key fails deterministically here.
+        self._write_config({"provider": "anthropic"})
+        env = dict(os.environ)
+        for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+                    "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                    "NEXVORA_PROVIDER", "LOOPHALT_AGENT_PROVIDER",
+                    "GROQ_API_KEY"):
+            env.pop(key, None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+             patch.dict(os.environ, env, clear=True), \
+             patch.object(urllib.request, "urlopen",
+                          self._urlopen_ok()):
+            rc = la.main(["doctor", "--cwd", str(self.root)])
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] Provider: ANTHROPIC_API_KEY is not set",
+                      out.getvalue())
+        self.assertIn("docs/providers.md", out.getvalue())
+
 
 class TestV03Features(unittest.TestCase):
     def setUp(self):
@@ -6473,7 +6690,7 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["nexvora", ""], 1),
-            ["completions", "config", "sessions"])
+            ["completions", "config", "doctor", "sessions"])
         self.assertEqual(
             self._bash_complete(["nexvora", "--provider", ""], 2),
             sorted(la.CONFIG_PROVIDERS))

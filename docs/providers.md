@@ -8,9 +8,13 @@ CLI accepts — where to get a key, which environment variables it reads,
 the default model, known limitations, and the three failures you are
 most likely to hit (auth, rate limit, model not found).
 
-Inside a session, `/doctor` prints the provider and model in use,
-whether the relevant key variable is set (never its value), and a link
-back to this guide.
+Inside a session, `/doctor` runs the setup checklist — config file
+validity, provider credentials (presence only, never the value),
+endpoint reachability with a minimal request, MCP server startup
+prerequisites and scanner availability — with the likely cause and
+concrete fix for each failing check; `nexvora doctor` runs the same
+checklist from the shell and exits 1 when any check fails, so it can
+gate scripts.
 
 ## All providers at a glance
 

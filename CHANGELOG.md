@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `/doctor` is now a full setup checklist, plus `nexvora doctor` (fixes #47). It reports config file validity, provider credentials (presence only — a key value never reaches the terminal), endpoint reachability with a minimal request (any HTTP response counts as reachable), MCP server startup prerequisites (each command resolves, each remote URL answers) and scanner availability, with the likely cause and concrete fix for each failing check. `nexvora doctor` exits 0 when every check passes and 1 when any fails, so it can gate scripts; `/doctor` in the REPL runs the same checklist. MCP servers are checked for startability rather than spawned, so doctor has no side effects. 11 new selftests (454 total).
+
 - Auto-memory (fixes #50). The agent can save a distilled project fact with the `remember` tool to `.nexvora/memory.md` (plain Markdown the user can read, edit or delete, with the source session recorded); stored facts load into context in later sessions, `/memory` lists them with their origin, and secret-looking facts are refused by a denylist plus the secret redactor. 6 new selftests.
 
 - Mid-stream provider errors are surfaced instead of swallowed (fixes #171). A provider error event arriving mid-stream now raises `ToolError` instead of returning the partial text as if the turn had completed; covered for Anthropic, OpenAI and Gemini. 3 new selftests (284 total).

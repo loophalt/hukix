@@ -68,6 +68,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -7261,30 +7262,8 @@ def handle_repl_command(line, session):
                       for c in sorted(session.commands)))
         return True
     if line == "/doctor":
-        provider = session.provider
-        print("Nexvora %s — doctor" % VERSION)
-        print("Provider: %s" % provider.name)
-        print("Model: %s" % getattr(provider, "model", "(unknown)"))
-        base_url = getattr(provider, "base_url", None)
-        if base_url:
-            print("Endpoint: %s" % base_url)
-        key_envs = PROVIDER_KEY_ENVS.get(provider.name)
-        if key_envs is None:
-            print("API key: unknown provider")
-        elif not key_envs:
-            print("API key: not needed (local provider)")
-        else:
-            # Presence only — a key value must never reach the terminal.
-            print("API key: %s" % ", ".join(
-                "%s %s" % (name, "set" if os.environ.get(name) else "not set")
-                for name in key_envs))
-        print("Python: %s" % sys.version.split()[0])
-        print("Project: %s" % ctx.root)
-        mem_name, _ = load_memory(ctx.root)
-        print("Memory: %s" % (mem_name or "(none)"))
-        print("Provider setup guide: docs/providers.md (per-provider "
-              "setup, env vars and auth / rate-limit / model-not-found "
-              "troubleshooting)")
+        run_doctor(ctx.root, provider=session.provider,
+                   scanner=getattr(ctx, "scanner", None))
         return True
     if line == "/skills":
         if ctx.skills:
@@ -7533,6 +7512,231 @@ def validate_config(root):
     return 0
 
 
+def _probe_endpoint(base_url, urlopen=None):
+    """Minimal reachability probe for a provider/MCP endpoint (#47).
+
+    A GET that gets any HTTP response — even a 4xx/5xx — proves the
+    endpoint is reachable; only a transport failure (DNS, connect,
+    timeout) fails. No credentials are sent. Returns (ok, detail).
+    `urlopen` is injectable for the selftest.
+    """
+    opener = urlopen or urllib.request.urlopen
+    try:
+        req = urllib.request.Request(base_url, method="GET")
+        with opener(req, timeout=5) as resp:
+            return True, "HTTP %s" % getattr(resp, "status", "?")
+    except urllib.error.HTTPError as e:
+        return True, "HTTP %s" % e.code
+    except Exception as e:
+        return False, str(e) or e.__class__.__name__
+
+
+def run_doctor(root, provider=None, provider_error=None, scanner=None,
+               urlopen=None, print_fn=print):
+    """Run the /doctor checklist (fixes #47); return an exit code.
+
+    Reports config validity, provider credentials (presence only — a
+    key value never reaches the terminal), endpoint reachability with
+    a minimal request, MCP server startup prerequisites, and scanner
+    availability. Each failing check prints the likely cause and the
+    concrete fix. Returns 0 when every check passes, 1 when any
+    fails, so `nexvora doctor` can gate scripts. `provider` is a live
+    provider object when one could be built; otherwise the provider
+    check reports `provider_error`. `urlopen` is injectable for the
+    selftest (defaults to urllib.request.urlopen).
+    """
+    print_fn("Nexvora %s — doctor" % VERSION)
+    failures = 0
+    # -- config -------------------------------------------------------
+    cfg_path, cfg_data, warnings, errors = _read_config_file(root)
+    cfg = cfg_data if isinstance(cfg_data, dict) else {}
+    if errors:
+        failures += 1
+        print_fn("[FAIL] Config: %s" % errors[0])
+        print_fn("       fix: correct %s (run `nexvora config validate` "
+                 "to check)" % cfg_path)
+    else:
+        for warning in warnings:
+            print_fn("[warn] Config: %s" % warning)
+        if cfg_path.is_file():
+            print_fn("[ok] Config: valid: %s" % cfg_path)
+        else:
+            print_fn("[ok] Config: no config file — defaults in use")
+    # -- provider + credentials + endpoint ----------------------------
+    if provider is None:
+        failures += 1
+        print_fn("[FAIL] Provider: %s"
+                 % (provider_error or "no provider configured"))
+        print_fn("       fix: set the API key for your provider, or use "
+                 "--provider ollama for a local model with no key "
+                 "(see docs/providers.md)")
+    else:
+        print_fn("[ok] Provider: %s — Model: %s"
+                 % (provider.name,
+                    getattr(provider, "model", "(unknown)")))
+        key_envs = PROVIDER_KEY_ENVS.get(provider.name)
+        if key_envs is None:
+            print_fn("[--] API key: unknown provider %r — cannot check"
+                     % provider.name)
+        elif not key_envs:
+            print_fn("[ok] API key: not needed (local provider)")
+        else:
+            # A key from a connected account (the provider was built
+            # with it) counts as present even when its env var is
+            # unset; presence is reported, the value never is.
+            have_key = getattr(provider, "api_key", None)
+            set_envs = [name for name in key_envs
+                        if os.environ.get(name)]
+            if set_envs or have_key:
+                detail = ", ".join("%s set" % name for name in set_envs)
+                print_fn("[ok] API key: %s"
+                         % (detail or "set (connected account)"))
+            else:
+                failures += 1
+                print_fn("[FAIL] API key: %s not set"
+                         % " / ".join(key_envs))
+                print_fn("       fix: export %s (see docs/providers.md)"
+                         % key_envs[0])
+        base_url = getattr(provider, "base_url", None)
+        if base_url:
+            ok, detail = _probe_endpoint(base_url, urlopen=urlopen)
+            if ok:
+                print_fn("[ok] Endpoint: %s — reachable (%s)"
+                         % (base_url, detail))
+            else:
+                failures += 1
+                print_fn("[FAIL] Endpoint: %s — unreachable: %s"
+                         % (base_url, detail))
+                print_fn("       fix: check the network and the endpoint "
+                         "URL, or start the local server for a local "
+                         "provider (see docs/providers.md)")
+        else:
+            print_fn("[--] Endpoint: no configurable endpoint to probe")
+    # -- MCP servers --------------------------------------------------
+    servers = cfg.get("mcp_servers") or {}
+    if not servers:
+        print_fn("[ok] MCP servers: none configured")
+    else:
+        for name, server in servers.items():
+            prefix = "mcp_servers.%s" % name
+            if not isinstance(server, dict):
+                failures += 1
+                print_fn("[FAIL] MCP '%s': not an object with command "
+                         "or url" % name)
+                print_fn("       fix: correct %s in %s"
+                         % (prefix, cfg_path))
+                continue
+            command = server.get("command")
+            url = server.get("url")
+            if command and url:
+                failures += 1
+                print_fn("[FAIL] MCP '%s': command and url are mutually "
+                         "exclusive" % name)
+                print_fn("       fix: use one transport in %s" % prefix)
+            elif url:
+                if not isinstance(url, str):
+                    failures += 1
+                    print_fn("[FAIL] MCP '%s': url must be a string"
+                             % name)
+                    print_fn("       fix: correct %s in %s"
+                             % (prefix, cfg_path))
+                    continue
+                ok, detail = _probe_endpoint(url, urlopen=urlopen)
+                if ok:
+                    print_fn("[ok] MCP '%s': %s reachable (%s)"
+                             % (name, url, detail))
+                else:
+                    failures += 1
+                    print_fn("[FAIL] MCP '%s': %s unreachable: %s"
+                             % (name, url, detail))
+                    print_fn("       fix: check the URL and that the "
+                             "server is running")
+            elif command:
+                # Doctor checks the server *can* start — the command
+                # resolves — rather than spawning it: starting every
+                # server here would duplicate session startup and its
+                # side effects (issue #47).
+                if (not isinstance(command, list) or not command
+                        or any(not isinstance(item, str)
+                               or not item.strip() for item in command)):
+                    failures += 1
+                    print_fn("[FAIL] MCP '%s': command must be a "
+                             "non-empty array of command strings" % name)
+                    print_fn("       fix: correct %s in %s"
+                             % (prefix, cfg_path))
+                    continue
+                exe = command[0]
+                found = (Path(exe).is_file() if "/" in exe
+                         else shutil.which(exe))
+                if found:
+                    print_fn("[ok] MCP '%s': command %r found"
+                             % (name, exe))
+                else:
+                    failures += 1
+                    print_fn("[FAIL] MCP '%s': command %r not found"
+                             % (name, exe))
+                    print_fn("       fix: install %s or correct %s in %s"
+                             % (exe, prefix, cfg_path))
+            else:
+                failures += 1
+                print_fn("[FAIL] MCP '%s': no command or url configured"
+                         % name)
+                print_fn("       fix: give %s a command or a url" % prefix)
+    # -- scanner ------------------------------------------------------
+    found = _find_scanner(types.SimpleNamespace(scanner=scanner))
+    if found:
+        print_fn("[ok] Scanner: %s" % found)
+    else:
+        failures += 1
+        print_fn("[FAIL] Scanner: Loophalt scanner not found")
+        print_fn("       fix: `pip install loophalt` or set "
+                 "LOOPHALT_SCANNER to the path of loophalt.py")
+    # -- context ------------------------------------------------------
+    print_fn("Python: %s" % sys.version.split()[0])
+    print_fn("Project: %s" % root)
+    mem_name, _ = load_memory(root)
+    print_fn("Memory: %s" % (mem_name or "(none)"))
+    print_fn("Provider setup guide: docs/providers.md (per-provider "
+             "setup, env vars and auth / rate-limit / model-not-found "
+             "troubleshooting)")
+    if failures:
+        print_fn("doctor: %d check(s) failed" % failures)
+        return 1
+    print_fn("doctor: all checks passed")
+    return 0
+
+
+def run_doctor_cli(root):
+    """`nexvora doctor` (fixes #47): run the checklist, no session.
+
+    A malformed config is reported by the checklist itself instead
+    of aborting startup, so the failing check is visible with its fix.
+    """
+    _path, data, _warnings, _errors = _read_config_file(root)
+    cfg = data if isinstance(data, dict) else {}
+    provider = None
+    provider_error = None
+    try:
+        provider = make_provider(cfg.get("provider"), cfg.get("model"))
+    except ToolError as e:
+        provider_error = str(e)
+    return run_doctor(root, provider=provider,
+                      provider_error=provider_error)
+
+
+def _build_doctor_parser():
+    doctor_ap = argparse.ArgumentParser(
+        prog="nexvora doctor",
+        description="Diagnose install, config and provider connectivity: "
+                    "config validity, provider credentials (never "
+                    "printed), endpoint reachability, MCP server startup "
+                    "prerequisites and scanner availability. Exit 0 when "
+                    "every check passes, 1 when any fails.")
+    doctor_ap.add_argument("--cwd", default=".",
+                           help="project root (default: .)")
+    return doctor_ap
+
+
 def _build_export_parser():
     export_ap = argparse.ArgumentParser(
         prog="nexvora sessions export",
@@ -7710,7 +7914,7 @@ _nexvora_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config sessions" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config doctor sessions" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -7780,6 +7984,7 @@ _nexvora() {
         _describe -t subcommands 'nexvora subcommand' \\
             'sessions:saved session commands' \\
             'config:configuration commands' \\
+            'doctor:diagnose install, config and provider connectivity' \\
             'completions:print shell completion scripts'
         return
     fi
@@ -7841,7 +8046,7 @@ def _fish_completions_script():
     for cmd in ("nexvora", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config sessions' -a 'completions config sessions'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor sessions' -a 'completions config doctor sessions'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
@@ -7887,6 +8092,9 @@ def main(argv=None):
             search_ap.error("--limit must be at least 1")
         return run_session_search(" ".join(search_ns.query),
                                   limit=search_ns.limit)
+    if args[:1] == ["doctor"]:
+        doctor_ns = _build_doctor_parser().parse_args(args[1:])
+        return run_doctor_cli(doctor_ns.cwd)
     if args[:2] == ["config", "validate"]:
         validate_ns = _build_validate_parser().parse_args(args[2:])
         return validate_config(validate_ns.cwd)
