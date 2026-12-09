@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- MCP OAuth authentication for remote servers (fixes #64). A remote
+  `mcp_servers` entry can declare an `oauth` block (`client_id`,
+  `authorization_url`, `token_url`, optional `scope`,
+  `client_secret_env`, `redirect_port`) instead of a static
+  `Authorization` header. `nexvora mcp login <name>` runs the
+  authorisation-code flow with PKCE and state in the browser
+  (loopback redirect; `--no-browser` prints the URL) and stores the
+  token in the credential store at `~/.nexvora/credentials.json`
+  (mode 0600, overridable with `NEXVORA_CREDENTIALS_FILE`, never in
+  project config). Requests carry the token as a Bearer header on
+  both HTTP transports; a 401 triggers exactly one refresh attempt
+  and retry, then a clear "run `nexvora mcp login <name>` again"
+  error. `nexvora mcp logout <name>` removes the stored token.
+  Config validation covers the new block, and shell completions
+  know the `mcp` subcommand. 8 new selftests mock the token
+  endpoint and verify header injection and refresh behaviour
+  (490 total).
+
 - Sub-agent definition files (fixes #58). Agent definitions load from `.hukix/agents/*.md` in the project and `~/.hukix/agents/*.md` for the user (legacy `.nexvora/agents/` still works), with frontmatter for name, description and tool restrictions (`tools` / `allowed_tools`, `disallowed_tools`). The main agent sees the catalogue in its system prompt and spawns a named agent with `spawn_agent` (`agent` argument); the REPL can force one turn with `@name`, and `/agents` lists the loaded definitions. A definition's tool restrictions are enforced in the dispatcher (`run_tool` refuses disallowed calls), not just requested in prose. A read-only `reviewer` example ships in `.hukix/agents/`, and `docs/agents.md` documents the format, precedence and limits. 14 new selftests (479 total).
 
 - `/doctor` is now a real checkup, and `nexvora doctor` runs it without starting a session (fixes #47). It reports config validity, provider credential presence (variable name only — a key value never reaches the terminal), endpoint reachability with a minimal request (`GET /models`, with an auth-specific fix on 401/403), MCP server startup, and scanner availability; each failing check prints the likely cause and the concrete fix, and `nexvora doctor` exits 1 when any check fails so it can gate scripts (warnings, e.g. a missing optional scanner, do not fail it). 14 new selftests, covering the malformed-config and missing-credential cases (465 total).
