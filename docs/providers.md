@@ -109,6 +109,25 @@ the env var (or no key, for a local preset) is the only route.
   responses and retries with API keys redacted, which is safe to paste
   into a bug report.
 
+## Cost estimates
+
+Every turn prints its token usage with the estimated cost next to
+it — `[tokens: 1234 in (89 cached) / 567 out · est. cost $0.0123]`
+— and `/cost` shows the running session totals in the same form.
+The dollar figure is always an estimate: it comes from a small
+built-in price table of per-provider/model list prices (USD per 1M
+tokens, `DEFAULT_PRICES` in `nexvora.py`), and providers change
+prices, so treat it as a budgeting aid, not a bill. Cached input
+tokens are billed at the cheaper cached rate. Costs accumulate
+across compaction and sub-agent runs, and are saved with the
+session, so exports show the recorded estimate. Local providers
+(`ollama`, `lmstudio`, `llamacpp`, `vllm`) are priced at $0; a
+provider/model with no known price reports `est. cost unknown`
+instead of an invented figure. Override prices in `.nexvora.json`
+with the `pricing` key — `"provider/model"` for one model or
+`"provider"` for every model of a provider (see
+docs/cli-reference.md).
+
 ## Anthropic
 
 - **Get a key:** create one in the Anthropic Console
