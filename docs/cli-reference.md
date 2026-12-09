@@ -18,6 +18,7 @@ nexvora config validate                       # check .nexvora.json without star
 nexvora doctor                                  # run the setup checkup without starting a session (see below)
 nexvora sessions export my-session            # render a saved session as Markdown (see below)
 nexvora completions bash                      # print a bash completion script (zsh and fish also available)
+nexvora mcp login remote                      # OAuth login for a remote MCP server (nexvora mcp logout remote removes the token)
 nexvora sessions search bakery menu           # search saved sessions by message text (see below)
 ```
 
@@ -71,6 +72,8 @@ interactive session.
 | `nexvora doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
 | `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
 | `nexvora completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash), after `compinit` (zsh — or save the output as `_nexvora` on `$fpath`), or `nexvora completions fish | source` (fish — or save it to `~/.config/fish/completions/nexvora.fish`). |
+| `nexvora mcp login <server>` | `--cwd PATH` (default `.`), `--no-browser` | Run the OAuth authorisation-code flow (PKCE) for a remote MCP server whose `.nexvora.json` entry has an `oauth` block (`client_id`, `authorization_url`, `token_url`, optional `scope`, `client_secret_env`, `redirect_port`). Opens the authorisation page in the browser (`--no-browser` prints the URL instead) and waits on a loopback redirect. The token is stored in `~/.nexvora/credentials.json` (mode 0600, never in project config) and sent as a Bearer header; a 401 triggers one refresh attempt, then a clear "run `nexvora mcp login <server>` again" error. Exit 0 on success, 1 when login fails, 2 for an unknown server or missing `oauth` config. |
+| `nexvora mcp logout <server>` | `--cwd PATH` (default `.`) | Remove the stored OAuth token for a remote MCP server. Exit 0 whether or not a token was stored. |
 | `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
 
 ## REPL commands
@@ -117,7 +120,7 @@ file with `nexvora config validate`.
 | `shell_env_allowlist` | array of environment variable names | `[]` | Exact variable names child processes may see even though they look secret (see `--allow-shell-env`). Everything secret-looking that is not listed is scrubbed. |
 | `no_network` | boolean | `false` | Block outbound network access for shell commands, hooks and web tools (see `--no-network` for exactly what is and is not blocked). |
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
-| `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number) | `{}` | MCP servers to connect to at startup. |
+| `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number; remote servers use `url`, `transport`, `headers` and an optional `oauth` block — see `nexvora mcp login`) | `{}` | MCP servers to connect to at startup. |
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
 
 ## Environment variables
@@ -133,6 +136,7 @@ also listed per provider in docs/providers.md.
 | `NEXVORA_MODEL` | provider default | Model name override when neither `--model` nor the `model` config key is set. |
 | `LOOPHALT_AGENT_MODEL` | — | Fallback model name, used when `NEXVORA_MODEL` is unset. |
 | `NEXVORA_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
+| `NEXVORA_CREDENTIALS_FILE` | `~/.nexvora/credentials.json` | Where MCP OAuth tokens are stored (see `nexvora mcp login`). |
 | `NEXVORA_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
 | `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
