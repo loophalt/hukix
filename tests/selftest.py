@@ -6184,5 +6184,105 @@ class TestAskUser(unittest.TestCase):
             self.assertEqual(seen[0].interactive, expected, argv)
 
 
+
+class TestApplyPatch(unittest.TestCase):
+    """apply_patch (issue #16): add/update/delete, atomic, precise errors."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root)
+        (self.root / "a.py").write_text("one\ntwo\nthree\n",
+                                        encoding="utf-8")
+        (self.root / "gone.py").write_text("bye\n", encoding="utf-8")
+        la.tool_read_file(self.ctx, "a.py")
+        la.tool_read_file(self.ctx, "gone.py")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_add_update_delete_in_one_patch(self):
+        patch = ("*** Begin Patch\n"
+                 "*** Add File: pkg/new.py\n+hello\n+world\n"
+                 "*** Update File: a.py\n@@\n one\n-two\n+TWO\n three\n"
+                 "*** Delete File: gone.py\n"
+                 "*** End Patch\n")
+        result = la.tool_apply_patch(self.ctx, patch)
+        self.assertIn("applied patch (3 files)", result)
+        self.assertEqual((self.root / "pkg" / "new.py").read_text(
+            encoding="utf-8"), "hello\nworld\n")
+        self.assertEqual((self.root / "a.py").read_text(encoding="utf-8"),
+                         "one\nTWO\nthree\n")
+        self.assertFalse((self.root / "gone.py").exists())
+        # Every touched file was checkpointed: /undo walks them back.
+        self.assertEqual(len(self.ctx.checkpoints), 3)
+        la.Context.undo_last(self.ctx)  # gone.py restored
+        self.assertEqual((self.root / "gone.py").read_text(
+            encoding="utf-8"), "bye\n")
+
+    def test_context_mismatch_writes_nothing(self):
+        patch = ("*** Begin Patch\n"
+                 "*** Add File: new.py\n+hello\n"
+                 "*** Update File: a.py\n@@\n one\n-nope\n+NOPE\n"
+                 "*** End Patch\n")
+        with self.assertRaises(la.ToolError) as caught:
+            la.tool_apply_patch(self.ctx, patch)
+        self.assertIn("a.py hunk 1", str(caught.exception))
+        # Atomic: the add before the failing update did not happen.
+        self.assertFalse((self.root / "new.py").exists())
+        self.assertEqual((self.root / "a.py").read_text(encoding="utf-8"),
+                         "one\ntwo\nthree\n")
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_malformed_patch_precise_errors(self):
+        for patch, needle in (
+                ("no markers", "*** Begin Patch"),
+                ("*** Begin Patch\n*** Frobnicate: a.py\n*** End Patch",
+                 "expected"),
+                ("*** Begin Patch\n*** Add File: x.py\nnot-plus\n"
+                 "*** End Patch", "x.py (add)"),
+                ("*** Begin Patch\n*** Update File: a.py\n one\n"
+                 "*** End Patch", "a.py hunk 1"),
+                ("*** Begin Patch\n*** Delete File: gone.py\n+extra\n"
+                 "*** End Patch", "gone.py (delete)")):
+            with self.assertRaises(la.ToolError, msg=patch) as caught:
+                la.tool_apply_patch(self.ctx, patch)
+            self.assertIn(needle, str(caught.exception), patch)
+
+    def test_add_existing_and_delete_missing_refused(self):
+        with self.assertRaises(la.ToolError):
+            la.tool_apply_patch(
+                self.ctx,
+                "*** Begin Patch\n*** Add File: a.py\n+x\n*** End Patch")
+        with self.assertRaises(la.ToolError):
+            la.tool_apply_patch(
+                self.ctx,
+                "*** Begin Patch\n*** Delete File: missing.py\n"
+                "*** End Patch")
+
+    def test_prior_read_and_path_escape(self):
+        (self.root / "unread.py").write_text("x\n", encoding="utf-8")
+        with self.assertRaises(la.ToolError) as caught:
+            la.tool_apply_patch(
+                self.ctx,
+                "*** Begin Patch\n*** Update File: unread.py\n@@\n-x\n+y\n"
+                "*** End Patch")
+        self.assertIn("not been read", str(caught.exception))
+        with self.assertRaises(la.ToolError):
+            la.tool_apply_patch(
+                self.ctx,
+                "*** Begin Patch\n*** Add File: ../escape.py\n+x\n"
+                "*** End Patch")
+
+    def test_apply_patch_is_a_write_tool(self):
+        self.assertIn("apply_patch", la.WRITE_TOOLS)
+        self.ctx.plan_mode = True
+        result = la.run_tool(
+            self.ctx, "apply_patch",
+            {"patch": "*** Begin Patch\n*** Add File: x.py\n+x\n"
+                      "*** End Patch"})
+        self.assertIn("plan mode", result)
+        self.assertFalse((self.root / "x.py").exists())
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
