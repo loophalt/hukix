@@ -688,10 +688,12 @@ class Context:
                  depth=0, provider=None, system_prompt=None,
                  append_system_prompt=None, require_prior_read=True,
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-                 shell_env_allowlist=None, no_network=False):
+                 shell_env_allowlist=None, no_network=False,
+                 scan_on_write=True):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
+        self.scan_on_write = bool(scan_on_write)  # config "scan_on_write"
         self.input_fn = input_fn or input
         self.print_fn = print_fn or print
         self.shell_timeout = shell_timeout
@@ -2648,13 +2650,15 @@ def _find_scanner(ctx):
     return None
 
 
-def tool_loophalt_scan(ctx, path="."):
+def _scanner_findings(ctx, target):
+    """Run Loophalt on an already-resolved target; return its finding dicts.
+
+    Returns None when no scanner is installed. Raises ToolError when the
+    scanner runs but produces no usable report.
+    """
     scanner = _find_scanner(ctx)
     if not scanner:
-        return ("Loophalt scanner not found. Install it with "
-                "`pip install loophalt` or set LOOPHALT_SCANNER to the "
-                "path of loophalt.py. The code was NOT scanned.")
-    target = _resolve(ctx, path)
+        return None
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
         tmp = tf.name
     try:
@@ -2676,6 +2680,58 @@ def tool_loophalt_scan(ctx, path="."):
     findings = data.get("findings", data) if isinstance(data, dict) else data
     if not isinstance(findings, list):
         raise ToolError("unexpected scanner report shape")
+    return findings
+
+
+# Scan-on-write: code files scanned right after write_file/edit_file.
+SCAN_ON_WRITE_SUFFIXES = {
+    ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".htm",
+    ".php", ".rb", ".go", ".java", ".cs", ".rs", ".c", ".h", ".cpp", ".hpp",
+    ".sh", ".vue", ".svelte",
+}
+SCAN_ON_WRITE_SEVERITIES = ("critical", "high")
+
+
+def _scan_on_write(ctx, path):
+    """Scan one written file; return critical/high findings as text.
+
+    Returns "" (silence) when the feature is off, the file is not code,
+    the file is clean, or no scanner is installed. The explicit
+    loophalt_scan tool still reports a missing scanner.
+    """
+    if not ctx.scan_on_write:
+        return ""
+    try:
+        target = _resolve(ctx, path)
+        if target.suffix.lower() not in SCAN_ON_WRITE_SUFFIXES:
+            return ""
+        findings = _scanner_findings(ctx, target)
+    except (ToolError, OSError, ValueError, subprocess.SubprocessError):
+        # Scan-on-write is advisory: a broken or hung scanner must not
+        # crash the agent loop or change the write's result.
+        return ""
+    hits = [f for f in (findings or [])
+            if str(f.get("severity", "")).lower() in SCAN_ON_WRITE_SEVERITIES]
+    if not hits:
+        return ""
+    lines = ["\n[loophalt scan-on-write: %d critical/high finding(s) in %s — "
+             "fix them in your next step]" % (len(hits), path)]
+    for f in hits[:20]:
+        lines.append("- %s [%s] %s:%s — %s" % (
+            f.get("rule_id", "?"), f.get("severity", "?"),
+            f.get("path", path), f.get("line", "?"), f.get("title", "")))
+    if len(hits) > 20:
+        lines.append("... and %d more" % (len(hits) - 20))
+    return "\n".join(lines)
+
+
+def tool_loophalt_scan(ctx, path="."):
+    if not _find_scanner(ctx):
+        return ("Loophalt scanner not found. Install it with "
+                "`pip install loophalt` or set LOOPHALT_SCANNER to the "
+                "path of loophalt.py. The code was NOT scanned.")
+    target = _resolve(ctx, path)
+    findings = _scanner_findings(ctx, target)
     if not findings:
         return "Loophalt scan of %s: 0 findings. Clean." % path
     lines = ["Loophalt scan of %s: %d finding(s)" % (path, len(findings))]
@@ -3348,6 +3404,7 @@ def run_tool(ctx, name, args):
         finally:
             ctx.auto_yes = saved_auto_yes
         if name in ("write_file", "edit_file") and not result.startswith("error"):
+            result += _scan_on_write(ctx, (args or {}).get("path", ""))
             result += _run_hook(ctx, "after_write")
         if name in UNTRUSTED_TOOLS and not result.startswith("error"):
             result = wrap_untrusted_content(name, result)
@@ -5247,7 +5304,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
-               "max_tool_output_chars", "shell_env_allowlist", "no_network"}
+               "max_tool_output_chars", "shell_env_allowlist", "no_network",
+               "scan_on_write"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -5861,6 +5919,8 @@ def validate_config_data(data, path=".nexvora.json"):
     if ("require_prior_read" in data
             and not isinstance(data["require_prior_read"], bool)):
         error("require_prior_read", "a boolean", data["require_prior_read"])
+    if "scan_on_write" in data and not isinstance(data["scan_on_write"], bool):
+        error("scan_on_write", "a boolean", data["scan_on_write"])
     if "allow_shell" in data:
         value = data["allow_shell"]
         if not isinstance(value, list) or any(
@@ -6461,6 +6521,7 @@ def main(argv=None):
                   plan_mode=bool(ns.plan),
                   allow_shell=cfg.get("allow_shell") or [],
                   hooks=cfg.get("hooks") or {},
+                  scan_on_write=cfg.get("scan_on_write", True),
                   system_prompt=system_prompt,
                   append_system_prompt=append_system_prompt,
                   require_prior_read=cfg.get("require_prior_read", True),

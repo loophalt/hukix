@@ -104,6 +104,14 @@
   still running when the session ends are killed and their final output
   is summarised into the saved session transcript, so the work is never
   lost silently. 5 new selftests (224 total).
+- Scan-on-write (fixes #90). After each successful `write_file` or
+  `edit_file` on a code file, Nexvora scans that file with Loophalt and
+  appends any critical or high findings, with rule, line and title, to the
+  tool result, so the model can fix them in the next step. Clean files add
+  nothing. Turn it off with `"scan_on_write": false` in `.nexvora.json`.
+  Non-code files are not scanned, and when no scanner is installed the
+  write result is unchanged. 6 new selftests.
+
 - The context guard budget follows the provider (fixes #135). The
   150k budget was hard-coded in `_guard_context`, `_compact_context` and
   `agent_turn`, so small-window models such as Ollama's qwen2.5-coder

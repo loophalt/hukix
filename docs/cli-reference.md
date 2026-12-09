@@ -105,6 +105,7 @@ file with `nexvora config validate`.
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
 | `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number) | `{}` | MCP servers to connect to at startup. |
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
+| `scan_on_write` | boolean | `true` | After each `write_file` / `edit_file` of a code file, run the Loophalt scanner on that file and add any critical/high findings to the tool result. A scanner failure or timeout never fails the write. |
 
 ## Environment variables
 

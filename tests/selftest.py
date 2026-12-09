@@ -96,7 +96,8 @@ target, outfile = sys.argv[2], sys.argv[4]
 findings = []
 p = Path = None
 import pathlib
-for f in pathlib.Path(target).rglob("*.py"):
+t = pathlib.Path(target)
+for f in ([t] if t.is_file() else t.rglob("*.py")):
     for i, line in enumerate(f.read_text().splitlines(), 1):
         if "eval(" in line:
             findings.append({"rule_id": "EVAL001", "severity": "critical",
@@ -162,6 +163,70 @@ class AgentLoopTest(unittest.TestCase):
                 os.environ["LOOPHALT_SCANNER"] = old
         if "not found" in result:
             self.assertIn("NOT scanned", result)
+
+
+class ScanOnWriteTest(unittest.TestCase):
+    """Critical/high findings reach the model in the write's own result."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.scan_tmp = tempfile.TemporaryDirectory()
+        self.scanner = Path(self.scan_tmp.name) / "fake_loophalt.py"
+        self.scanner.write_text(FAKE_SCANNER)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.scan_tmp.cleanup()
+
+    def ctx(self, **kw):
+        return la.Context(self.root, auto_yes=True, scanner=str(self.scanner),
+                          print_fn=lambda s: None, **kw)
+
+    def test_write_reports_finding_in_same_result(self):
+        out = la.run_tool(self.ctx(), "write_file",
+                          {"path": "app.py", "content": "x = eval(input())\n"})
+        self.assertTrue(out.startswith("wrote app.py"), out)
+        self.assertIn("scan-on-write: 1 critical/high finding(s) in app.py", out)
+        self.assertIn("EVAL001 [critical]", out)
+        self.assertRegex(out, r"app\.py:1 — eval\(\) on dynamic input")
+
+    def test_edit_reports_finding(self):
+        ctx = self.ctx()
+        la.run_tool(ctx, "write_file", {"path": "app.py", "content": "x = 1\n"})
+        out = la.run_tool(ctx, "edit_file", {"path": "app.py",
+                                             "old_text": "x = 1",
+                                             "new_text": "x = eval('1')"})
+        self.assertIn("EVAL001 [critical]", out)
+
+    def test_clean_file_adds_nothing(self):
+        out = la.run_tool(self.ctx(), "write_file",
+                          {"path": "app.py", "content": "x = int(input())\n"})
+        self.assertEqual(out, "wrote app.py (17 bytes)")
+
+    def test_disabled_by_config(self):
+        out = la.run_tool(self.ctx(scan_on_write=False), "write_file",
+                          {"path": "app.py", "content": "x = eval(input())\n"})
+        self.assertNotIn("scan-on-write", out)
+
+    def test_non_code_file_is_not_scanned(self):
+        out = la.run_tool(self.ctx(), "write_file",
+                          {"path": "notes.txt", "content": "eval(x)\n"})
+        self.assertNotIn("scan-on-write", out)
+
+    def test_scanner_timeout_does_not_break_write(self):
+        with patch.object(la, "_scanner_findings",
+                          side_effect=subprocess.TimeoutExpired("loophalt", 600)):
+            out = la.run_tool(self.ctx(), "write_file",
+                              {"path": "app.py", "content": "x = eval(input())\n"})
+        self.assertEqual(out, "wrote app.py (18 bytes)")
+
+    def test_config_key_must_be_boolean(self):
+        warnings, errors = la.validate_config_data({"scan_on_write": "no"})
+        self.assertTrue(any("scan_on_write" in e for e in errors), errors)
+        warnings, errors = la.validate_config_data({"scan_on_write": False})
+        self.assertEqual(errors, [])
+
 
 
 class TestToolOutputSpill(unittest.TestCase):
