@@ -76,6 +76,7 @@ session itself.
 | `/model [name]` | Show the current model, or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
 | `/undo` | Revert the last file change. |
+| `/diff` | Show every file change made this session: a summary and the diff. |
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
 | `/compact [focus]` | Summarise old context into a short summary. |
 | `/skills` | List project skills. |

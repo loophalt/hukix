@@ -922,6 +922,152 @@ class Context:
         return "restored %s to its previous content" % path
 
 
+DIFF_VIEW_LIMIT = 12000     # chars of diff text shown by /diff
+DIFF_SUMMARY_LIMIT = 100    # files listed in the /diff summary
+_BINARY = object()          # marks file contents /diff does not show as text
+
+
+def _as_text(data):
+    """Text of file bytes for diffing: "" for None, _BINARY when not text."""
+    if data is None:
+        return ""
+    if b"\0" in data:
+        return _BINARY
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _BINARY
+
+
+def _file_block(rel, old, new):
+    """(path, status, diff text) for one file; old/new are bytes or None."""
+    status = "A" if old is None else "D" if new is None else "M"
+    old_text, new_text = _as_text(old), _as_text(new)
+    header = "diff --git a/%s b/%s\n" % (rel, rel)
+    if old_text is _BINARY or new_text is _BINARY:
+        return rel, status, header + "Binary files differ\n"
+    body = difflib.unified_diff(
+        old_text.splitlines(True), new_text.splitlines(True),
+        fromfile="a/" + rel if old is not None else "/dev/null",
+        tofile="b/" + rel if new is not None else "/dev/null")
+    return rel, status, header + "".join(body)
+
+
+def _git_file_blocks(root):
+    """Blocks for `git diff HEAD` plus untracked files, or None outside git."""
+    try:
+        _git(root, ["rev-parse", "--git-dir"])
+        _git(root, ["rev-parse", "--verify", "-q", "HEAD"])  # fails before the first commit
+    except (ToolError, OSError):
+        return None
+    blocks = []
+    diff = _git(root, ["diff", "HEAD"])
+    for chunk in re.split(r"(?m)^(?=diff --git )", diff):
+        if not chunk.strip():
+            continue
+        m = re.match(r"diff --git a/(.*) b/(.*)", chunk)
+        rel = m.group(2) if m else "?"
+        if re.search(r"(?m)^new file mode", chunk):
+            status = "A"
+        elif re.search(r"(?m)^deleted file mode", chunk):
+            status = "D"
+        elif re.search(r"(?m)^rename from", chunk):
+            status = "R"
+        else:
+            status = "M"
+        blocks.append((rel, status, chunk))
+    for rel in _git(root, ["ls-files", "--others", "--exclude-standard"]).splitlines():
+        p = root / rel
+        if rel.strip() and p.is_file():
+            blocks.append(_file_block(rel, None, p.read_bytes()))
+    return blocks
+
+
+def _checkpoint_file_blocks(ctx):
+    """Blocks for files the session changed, from checkpoint snapshots.
+
+    Each file is diffed from its earliest snapshot to its current content,
+    so a file edited and then restored to its original text is left out.
+    Returns (blocks, moves) where moves is a list of (src, dst) pairs.
+    """
+    baseline, moves = {}, []
+    for _seq, path, old in ctx.checkpoints:
+        if isinstance(old, tuple) and len(old) == 2 and old[0] == "__moved_from__":
+            moves.append((old[1], path))
+            continue
+        baseline.setdefault(path, old)
+    blocks = []
+    for path, old in baseline.items():
+        p = Path(path)
+        try:
+            new = p.read_bytes() if p.is_file() else None
+        except OSError:
+            new = None
+        if old == new:
+            continue
+        blocks.append(_file_block(_display_path(ctx.root, p), old, new))
+    return blocks, moves
+
+
+def _display_path(root, p):
+    try:
+        return str(Path(p).relative_to(root))
+    except ValueError:
+        return str(p)
+
+
+def _diff_counts(text):
+    """(added, removed) line counts, ignoring the header before the first hunk."""
+    adds = dels = 0
+    in_hunk = False
+    for line in text.splitlines():
+        if line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            adds += 1
+        elif in_hunk and line.startswith("-"):
+            dels += 1
+    return adds, dels
+
+
+def session_diff(ctx):
+    """Report every file change this session, as a summary plus unified diff.
+
+    Inside a git repository this is `git diff HEAD` plus untracked files;
+    otherwise it is built from checkpoint snapshots. The summary is always
+    complete (up to DIFF_SUMMARY_LIMIT files); the diff text is truncated at
+    DIFF_VIEW_LIMIT characters so a very large change cannot flood the terminal.
+    """
+    root = ctx.root
+    moves = []
+    blocks = _git_file_blocks(root)
+    if blocks is not None:
+        title = "Session changes vs HEAD (git diff, untracked files included):"
+    else:
+        blocks, moves = _checkpoint_file_blocks(ctx)
+        title = "Session changes (no git repository with commits; from checkpoints):"
+    if not blocks and not moves:
+        return "No file changes this session."
+    lines = [title]
+    for rel, status, text in blocks[:DIFF_SUMMARY_LIMIT]:
+        adds, dels = _diff_counts(text)
+        lines.append("%s %s  +%d -%d" % (status, rel, adds, dels))
+    for src, dst in moves:
+        lines.append("R %s -> %s" % (_display_path(root, src), _display_path(root, dst)))
+    if len(blocks) > DIFF_SUMMARY_LIMIT:
+        lines.append("... and %d more files" % (len(blocks) - DIFF_SUMMARY_LIMIT))
+    body = "\n".join(text.rstrip("\n") for _, _, text in blocks)
+    if len(body) > DIFF_VIEW_LIMIT:
+        cut = body.rfind("\n", 0, DIFF_VIEW_LIMIT)
+        cut = cut if cut > 0 else DIFF_VIEW_LIMIT
+        body = body[:cut] + ("\n... [diff truncated: showing %d of %d chars; "
+                             "use git diff for the full patch]" % (cut, len(body)))
+    if body:
+        lines.append("")
+        lines.append(body)
+    return "\n".join(lines)
+
+
 def _resolve(ctx, path):
     p = (ctx.root / path).resolve() if not os.path.isabs(path) else Path(path).resolve()
     if p != ctx.root and ctx.root not in p.parents:
@@ -5990,6 +6136,7 @@ REPL_COMMANDS = [
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
+    ("/diff", "show every file change this session (summary and diff)"),
     ("/compact [focus]", "summarise old context into a short summary"),
     ("/skills", "list project skills"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
@@ -6180,6 +6327,12 @@ def handle_repl_command(line, session):
             print(note)
         print("Rewound to checkpoint %d (%d messages)."
               % (checkpoint_id, len(session.messages)))
+        return True
+    if line == "/diff":
+        try:
+            print(session_diff(ctx))
+        except ToolError as e:
+            print("error: %s" % e)
         return True
     if line == "/compact" or line.startswith("/compact "):
         focus = line[len("/compact"):].strip()

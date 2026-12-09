@@ -1994,11 +1994,15 @@ class TestReview(unittest.TestCase):
         self.assertIn("code-review mode", seen["system"])
 
     def test_not_a_repo(self):
-        plain = tempfile.mkdtemp(prefix="nexvora-norepo-")
+        plain = Path(tempfile.mkdtemp(prefix="nexvora-norepo-")).resolve()
+        # TMPDIR may sit inside a checkout; keep git from finding that repo.
+        ceiling = patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(plain.parent)})
+        ceiling.start()
         try:
             with self.assertRaises(la.ToolError):
-                la.gather_review(Path(plain))
+                la.gather_review(plain)
         finally:
+            ceiling.stop()
             shutil.rmtree(plain, ignore_errors=True)
 
 
@@ -4460,6 +4464,96 @@ class TestPriorReadEnforcement(unittest.TestCase):
                                     "require_prior_read: expected a boolean"):
             la.load_config(self.root)
 
+class TestSessionDiff(unittest.TestCase):
+    """/diff over a fixture project: the agent creates, edits and deletes files."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-diff-")
+        self.root = Path(self.tmp).resolve()
+        # The temp dir may sit inside another repo (TMPDIR under a checkout);
+        # stop git from climbing above the fixture so "outside git" really is.
+        self._ceiling = patch.dict(os.environ, {
+            "GIT_CEILING_DIRECTORIES": str(self.root.parent)})
+        self._ceiling.start()
+        self.env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        (self.root / "a.txt").write_text("alpha\n", encoding="utf-8")
+        (self.root / "gone.txt").write_text("bye\n", encoding="utf-8")
+        (self.root / "same.txt").write_text("same\n", encoding="utf-8")
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self._ceiling.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _session_changes(self):
+        # main now refuses to edit or delete a file the agent has not read
+        for name in ("a.txt", "gone.txt", "same.txt"):
+            la.run_tool(self.ctx, "read_file", {"path": name})
+        la.run_tool(self.ctx, "edit_file",
+                    {"path": "a.txt", "old_text": "alpha", "new_text": "beta"})
+        la.run_tool(self.ctx, "delete_file", {"path": "gone.txt"})
+        la.run_tool(self.ctx, "write_file", {"path": "new.txt", "content": "y\n"})
+        # edited and restored: must not appear in the report
+        la.run_tool(self.ctx, "edit_file",
+                    {"path": "same.txt", "old_text": "same", "new_text": "temp"})
+        la.run_tool(self.ctx, "edit_file",
+                    {"path": "same.txt", "old_text": "temp", "new_text": "same"})
+
+    def test_checkpoint_report_outside_git(self):
+        self._session_changes()
+        out = la.session_diff(self.ctx)
+        self.assertIn("no git repository", out)
+        self.assertIn("M a.txt  +1 -1", out)
+        self.assertIn("D gone.txt  +0 -1", out)
+        self.assertIn("A new.txt  +1 -0", out)
+        self.assertNotIn("same.txt", out)
+        self.assertIn("-alpha", out)
+        self.assertIn("+beta", out)
+        self.assertIn("-bye", out)
+
+    def test_git_report_includes_untracked_files(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "init"],
+                       check=True, env=self.env)
+        self._session_changes()
+        out = la.session_diff(self.ctx)
+        self.assertIn("git diff, untracked files included", out)
+        self.assertIn("M a.txt  +1 -1", out)
+        self.assertIn("D gone.txt  +0 -1", out)
+        self.assertIn("A new.txt  +1 -0", out)
+        self.assertNotIn("same.txt", out)
+        self.assertIn("+beta", out)
+
+    def test_git_without_commits_falls_back_to_checkpoints(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=self.env)
+        self._session_changes()  # no HEAD yet: git diff HEAD cannot run
+        out = la.session_diff(self.ctx)
+        self.assertIn("no git repository", out)
+        self.assertIn("M a.txt  +1 -1", out)
+        self.assertIn("A new.txt  +1 -0", out)
+        self.assertNotIn("same.txt", out)
+
+    def test_nothing_changed(self):
+        self.assertEqual(la.session_diff(self.ctx), "No file changes this session.")
+
+    def test_large_diff_is_truncated(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "big.txt", "content": "line\n" * 5000})
+        with patch.object(la, "DIFF_VIEW_LIMIT", 200):
+            out = la.session_diff(self.ctx)
+        self.assertIn("A big.txt  +5000 -0", out)
+        self.assertIn("[diff truncated", out)
+        self.assertLess(len(out), 600)
+
+    def test_slash_diff_command_prints_report(self):
+        self._session_changes()
+        session = la.ReplSession(None, self.ctx, [], "", {}, 1)
+        printed = []
+        with patch("builtins.print", side_effect=lambda *a, **k: printed.append(a[0])):
+            la.handle_repl_command("/diff", session)
+        self.assertIn("A new.txt  +1 -0", printed[0])
 
 class TestStaleWriteProtection(unittest.TestCase):
     """Issue #102: content-aware stale-write detection on top of #23."""
