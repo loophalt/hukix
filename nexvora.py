@@ -3183,6 +3183,11 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "run_shell
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation"}
 
+# Read-only local tools that may run concurrently with each other. Anything
+# not listed (writes, shell, MCP, sub-agents, todos) runs alone and in order.
+PARALLEL_TOOLS = {"read_file", "read_many_files", "list_files", "grep"}
+PARALLEL_TOOL_WORKERS = 4
+
 
 def _run_hook(ctx, hook_name):
     cmd = ctx.hooks.get(hook_name)
@@ -5116,6 +5121,37 @@ def _malformed_call_message(tc):
             % (tc["name"], tc["args_error"], expected, raw))
 
 
+def run_tool_calls(ctx, calls):
+    """Run one block of tool calls; return their results in call order.
+
+    A run of consecutive PARALLEL_TOOLS calls executes concurrently on a
+    bounded pool. Every other call is a barrier: it starts only after all
+    earlier calls have finished and finishes before any later call starts,
+    so writes and shell commands keep their order relative to the reads
+    around them.
+    """
+    results = [None] * len(calls)
+
+    def _run(k):
+        name = calls[k]["name"]
+        result = run_tool(ctx, name, calls[k]["args"])
+        return _bound_tool_output(ctx, name, result)
+
+    i = 0
+    while i < len(calls):
+        j = i + 1
+        if calls[i]["name"] in PARALLEL_TOOLS:
+            while j < len(calls) and calls[j]["name"] in PARALLEL_TOOLS:
+                j += 1
+        if j - i == 1:
+            results[i] = _run(i)
+        else:
+            with ThreadPoolExecutor(max_workers=min(PARALLEL_TOOL_WORKERS, j - i)) as pool:
+                results[i:j] = list(pool.map(_run, range(i, j)))
+        i = j
+    return results
+
+
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     """Run one user turn (possibly many model/tool steps). Returns final text.
 
@@ -5207,6 +5243,10 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         if not resp["tool_calls"]:
             break
         malformed = []
+        runnable = [tc for tc in resp["tool_calls"] if not tc.get("args_error")]
+        for tc in runnable:
+            ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
+        executed = iter(run_tool_calls(ctx, runnable))
         for tc in resp["tool_calls"]:
             if tc.get("args_error"):
                 # Unparseable call: not a tool execution error. Do not run
@@ -5215,9 +5255,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
                 result = _malformed_call_message(tc)
                 debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
             else:
-                ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
-                result = run_tool(ctx, tc["name"], tc["args"])
-                result = _bound_tool_output(ctx, tc["name"], result)
+                result = next(executed)
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "name": tc["name"], "content": result})
         if malformed:

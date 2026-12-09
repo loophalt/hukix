@@ -4461,6 +4461,82 @@ class TestPriorReadEnforcement(unittest.TestCase):
             la.load_config(self.root)
 
 
+class TestParallelToolCalls(unittest.TestCase):
+    DELAY = 0.4
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda _: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _slow_read(self, delays):
+        """Fake read_file that sleeps for delays[path] seconds, then answers."""
+        import time
+
+        def fake(ctx, path, **_):
+            time.sleep(delays.get(path, 0))
+            return "content of %s" % path
+        return patch.dict(la.TOOL_FUNCS, {"read_file": fake})
+
+    def test_three_slow_reads_run_in_parallel_not_serially(self):
+        import time
+        calls = [call("%d" % i, "read_file", {"path": "f%d" % i}) for i in range(3)]
+        delays = {"f0": self.DELAY, "f1": self.DELAY, "f2": self.DELAY}
+        with self._slow_read(delays):
+            start = time.monotonic()
+            serial = [la.run_tool(self.ctx, c["name"], c["args"]) for c in calls]
+            serial_secs = time.monotonic() - start
+            start = time.monotonic()
+            parallel = la.run_tool_calls(self.ctx, calls)
+            parallel_secs = time.monotonic() - start
+        self.assertEqual(parallel, serial)
+        self.assertGreaterEqual(serial_secs, 3 * self.DELAY * 0.9)
+        self.assertLess(parallel_secs, 2 * self.DELAY,
+                        "parallel reads took %.2fs, serial %.2fs"
+                        % (parallel_secs, serial_secs))
+
+    def test_results_keep_call_order_when_completion_order_differs(self):
+        calls = [call("a", "read_file", {"path": "slow"}),
+                 call("b", "read_file", {"path": "fast"}),
+                 call("c", "read_file", {"path": "mid"})]
+        delays = {"slow": 0.3, "fast": 0.0, "mid": 0.15}
+        with self._slow_read(delays):
+            results = la.run_tool_calls(self.ctx, calls)
+        self.assertEqual(results, ["content of slow", "content of fast",
+                                   "content of mid"])
+
+    def test_write_is_a_barrier_between_reads(self):
+        # the read after the write must see the file the write created
+        calls = [call("1", "read_file", {"path": "x.txt"}),
+                 call("2", "write_file", {"path": "x.txt", "content": "hello\n"}),
+                 call("3", "read_file", {"path": "x.txt"})]
+        results = la.run_tool_calls(self.ctx, calls)
+        self.assertIn("error", results[0])
+        self.assertIn("hello", results[2])
+        self.assertFalse(results[1].startswith("error"), results[1])
+
+    def test_agent_loop_appends_results_in_call_order(self):
+        script = [
+            {"text": "Reading.", "tool_calls": [
+                call("r1", "read_file", {"path": "p"}),
+                call("r2", "read_file", {"path": "q"})]},
+            {"text": "Done.", "tool_calls": []},
+        ]
+        (self.root / "p").write_text("P\n")
+        (self.root / "q").write_text("Q\n")
+        messages = []
+        final = la.agent_turn(ScriptedProvider(script), self.ctx, messages, "read both")
+        self.assertEqual(final, "Done.")
+        tool_msgs = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in tool_msgs], ["r1", "r2"])
+        self.assertIn("P", tool_msgs[0]["content"])
+        self.assertIn("Q", tool_msgs[1]["content"])
+
+
+
 class TestStaleWriteProtection(unittest.TestCase):
     """Issue #102: content-aware stale-write detection on top of #23."""
 
