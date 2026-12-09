@@ -168,6 +168,7 @@ Authorization headers are redacted from the log.
 | Tool | What it does |
 |---|---|
 | `read_file` / `read_many_files` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files |
+| `apply_patch` | Apply one structured multi-file patch document (add / update with hunks / delete) atomically — all files change or none do; a malformed patch or context mismatch names the file and hunk and writes nothing |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
