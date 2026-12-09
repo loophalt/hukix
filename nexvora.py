@@ -99,6 +99,9 @@ TURN_STEP_CAP = "step_cap"
 TURN_PROVIDER_ERROR = "provider_error"
 TURN_INTERRUPTED = "interrupted"
 TURN_MALFORMED_CALL = "malformed_call"
+# Issue #41: the run stopped because estimated spend reached the
+# --max-budget-usd cap. Reported like step_cap (exit code 3).
+TURN_BUDGET_CAP = "budget_cap"
 
 # Requeries: how many times a turn re-asks the model after a tool call
 # whose arguments were not valid JSON. The model gets a targeted correction
@@ -831,6 +834,10 @@ class Context:
         # totals. Restored on resume by restore_session_checkpoints.
         self.usage_input = 0
         self.usage_output = 0
+        # Estimated session spend in USD (issue #41): same accumulation
+        # as the token usage above, priced by estimate_cost_usd. The
+        # --max-budget-usd cap is checked against this total.
+        self.session_cost_usd = 0.0
 
     @staticmethod
     def _registry_key(path):
@@ -3319,10 +3326,21 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None):
                        "tool call will be refused by the dispatcher."
                        % ", ".join(sorted(allowed)))
     child_messages = []
+    # Issue #41: a child shares the parent's spending cap. It gets the
+    # budget that is left, and whatever it spends counts against the
+    # parent session afterwards, so a fan-out cannot blow past the cap
+    # through sub-agents.
+    child_budget = None
+    parent_cap = getattr(ctx, "max_budget_usd", None)
+    if parent_cap is not None:
+        child_budget = max(0.0, parent_cap - ctx.session_cost_usd)
     try:
         return agent_turn(provider, child, child_messages, task,
-                          max_steps=steps, system=system)
+                          max_steps=steps, system=system,
+                          max_budget_usd=child_budget)
     finally:
+        ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
+                                + getattr(child, "session_cost_usd", 0.0))
         # A child's background tasks die with the child, not with the
         # parent session (issue #17).
         finish_background_tasks(child)
@@ -3690,7 +3708,8 @@ def tool_remove_automation(ctx, name):
     return "automation %r removed" % name
 
 
-def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
+def run_due_automations(provider, ctx, system=None, max_steps=40, now=None,
+                        max_budget_usd=None):
     """Execute every due automation once through the normal agent loop.
 
     Appends one line per run to .nexvora/automations/logs/<name>.log and
@@ -3707,10 +3726,11 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
             continue
         started_at = datetime.now()
         stats = {"steps": 0, "usage": {"input": 0, "output": 0},
-                 "stop_reason": "error"}
+                 "cost_usd": 0.0, "stop_reason": "error"}
         try:
             final = agent_turn(provider, ctx, [], spec["task"],
-                               max_steps=max_steps, system=system, stats=stats)
+                               max_steps=max_steps, system=system, stats=stats,
+                               max_budget_usd=max_budget_usd)
             status, summary = "ok", (final or "").strip()
             stats["stop_reason"] = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
             if stats["stop_reason"] != TURN_COMPLETED:
@@ -6244,6 +6264,40 @@ def _describe_call(name, args):
     return name
 
 
+# USD per 1M tokens (input, output) for the provider default models
+# (issue #41). Published list prices — an estimate only, never a billing
+# meter: actual spend depends on the provider's current pricing, caching
+# and any discounts. Local runtimes bill nothing, so they cost $0.
+# An unlisted hosted model uses the highest listed rates, so a spending
+# cap errs on the safe side instead of silently under-counting.
+MODEL_PRICES_USD_PER_MILLION = {
+    "claude-sonnet-4-5": (3.0, 15.0),
+    "gpt-4.1": (2.0, 8.0),
+    "gemini-3-flash-preview": (0.5, 3.0),
+}
+MODEL_PRICES_DEFAULT_USD_PER_MILLION = (3.0, 15.0)
+
+
+def estimate_cost_usd(input_tokens, output_tokens, model=None,
+                      provider_name=None):
+    """Estimated USD spend for a provider call (issue #41).
+
+    ``model`` is the provider's model id; ``provider_name`` selects the
+    $0 local runtimes. Unknown models fall back to the highest listed
+    rates. Returns 0.0 when nothing was used.
+    """
+    if provider_name in LOCAL_PROVIDER_PRESETS:
+        return 0.0
+    rates = MODEL_PRICES_DEFAULT_USD_PER_MILLION
+    if model:
+        for name, price in MODEL_PRICES_USD_PER_MILLION.items():
+            if model == name or model.startswith(name + "-"):
+                rates = price
+                break
+    return ((input_tokens or 0) * rates[0]
+            + (output_tokens or 0) * rates[1]) / 1_000_000
+
+
 def _estimate_tokens(messages):
     """Rough token estimate (~4 chars/token) over the whole transcript."""
     total = 0
@@ -6405,7 +6459,7 @@ def _malformed_call_message(tc):
 
 
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
-               stats=None):
+               stats=None, max_budget_usd=None):
     """Run one user turn (possibly many model/tool steps). Returns final text.
 
     Records the turn outcome on ``ctx.last_turn_outcome``: "completed" when
@@ -6417,8 +6471,16 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     a context-overflow (ProviderError kind "context-overflow"), which
     compacts the conversation and retries the call once instead of
     ending the turn at a dead end.
+
+    ``max_budget_usd`` (issue #41) is a hard spending cap for the
+    session: when the estimated spend accumulated on
+    ``ctx.session_cost_usd`` reaches it, the turn stops cleanly with the
+    distinct outcome "budget_cap" and the work done so far — messages
+    and files — is preserved like any other stop. The cap is stored on
+    the context so sub-agents can share the remaining budget.
     """
     ctx.provider = provider
+    ctx.max_budget_usd = max_budget_usd
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
     # Lifecycle hook (issue #71): the prompt is submitted to the model
@@ -6439,6 +6501,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                      "content": _redact_secrets(user_text, [_provider_key])})
     final_text = ""
     usage_in = usage_out = 0
+    turn_cost_usd = 0.0
+    warned_80 = False
     budget = _context_budget(provider)
     overflow_retried = False
     if os.environ.get("NEXVORA_DEBUG"):
@@ -6446,6 +6510,15 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     for step in range(max_steps):
         if stats is not None:
             stats["steps"] = step + 1
+        # Issue #41: stop before another provider call when the cap is
+        # already reached (e.g. a resumed session) — no call is made.
+        if (max_budget_usd is not None
+                and ctx.session_cost_usd >= max_budget_usd):
+            ctx.last_turn_outcome = TURN_BUDGET_CAP
+            ctx.print_fn("(stopped: budget cap of $%.2f reached — "
+                         "estimated spend $%.2f)"
+                         % (max_budget_usd, ctx.session_cost_usd))
+            break
         _guard_context(messages, budget)
         if _estimate_tokens(messages) > budget:
             _compact_context(provider, system or SYSTEM_PROMPT, messages,
@@ -6492,6 +6565,28 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
         if stats is not None:
             stats["usage"] = {"input": usage_in, "output": usage_out}
+        # Issue #41: price this call against the spending cap. The
+        # warning fires here; the stop itself happens at the end of
+        # the step (below), so the tool calls in the response that
+        # crossed the cap — already paid for — still run, and the
+        # turn's partial work is preserved. Only the next provider
+        # call, which would add spend, is blocked.
+        call_cost = estimate_cost_usd(
+            u.get("input", 0), u.get("output", 0),
+            getattr(provider, "model", None),
+            getattr(provider, "name", None))
+        turn_cost_usd += call_cost
+        ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
+                                + call_cost)
+        if stats is not None:
+            stats["cost_usd"] = round(turn_cost_usd, 4)
+        if (max_budget_usd is not None and not warned_80
+                and ctx.session_cost_usd >= 0.8 * max_budget_usd
+                and ctx.session_cost_usd < max_budget_usd):
+            warned_80 = True
+            ctx.print_fn("(budget warning: estimated spend $%.2f is "
+                         "80%% of the $%.2f cap)"
+                         % (ctx.session_cost_usd, max_budget_usd))
         msg = {"role": "assistant", "content": resp["text"]}
         if resp["tool_calls"]:
             msg["tool_calls"] = resp["tool_calls"]
@@ -6532,11 +6627,27 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 ", ".join(tc["name"] for tc in malformed)))
             ctx.print_fn("  (requery %d/%d: malformed tool call)"
                          % (ctx.last_turn_requeries, MAX_REQUERIES))
+        # Issue #41: the spending cap stops the turn at the end of
+        # the step that crossed it — after that step's tool calls
+        # ran — instead of letting the loop make another provider
+        # call. A malformed-call requery is a provider call too, so
+        # the cap wins over requerying.
+        if (max_budget_usd is not None
+                and ctx.session_cost_usd >= max_budget_usd):
+            ctx.last_turn_outcome = TURN_BUDGET_CAP
+            ctx.print_fn("(stopped: budget cap of $%.2f reached — "
+                         "estimated spend $%.2f)"
+                         % (max_budget_usd, ctx.session_cost_usd))
+            break
     else:
         ctx.last_turn_outcome = TURN_STEP_CAP
         ctx.print_fn("(stopped after %d steps)" % max_steps)
     if usage_in or usage_out:
         ctx.print_fn("[tokens: %d in / %d out]" % (usage_in, usage_out))
+    if max_budget_usd is not None:
+        ctx.print_fn("[estimated spend: $%.4f this turn / $%.4f this "
+                     "session — cap $%.2f]"
+                     % (turn_cost_usd, ctx.session_cost_usd, max_budget_usd))
     # Lifecycle hook (issue #71): the turn is over — completed, step
     # cap, or malformed-call stop. Provider errors raise out of here
     # before this point, so Stop fires only for a finished turn.
@@ -6547,7 +6658,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
-               "max_tool_output_chars", "shell_env_allowlist", "no_network"}
+               "max_tool_output_chars", "shell_env_allowlist", "no_network",
+               "max_budget_usd"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -6724,7 +6836,7 @@ def _deserialize_file_checkpoints(entries):
 
 def save_session(name, messages, root=None, checkpoints=None,
                  file_checkpoints=None, todos=None, provider=None,
-                 model=None, usage=None):
+                 model=None, usage=None, cost_usd=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
     # provider/model/usage (issue #55) are recorded so a transcript
@@ -6742,6 +6854,11 @@ def save_session(name, messages, root=None, checkpoints=None,
                "usage": ({"input": int(usage.get("input") or 0),
                           "output": int(usage.get("output") or 0)}
                          if isinstance(usage, dict) else None),
+               # Issue #41: estimated session spend, so a resumed session
+               # keeps counting against the same budget cap.
+               "cost_usd": (round(float(cost_usd), 4)
+                            if isinstance(cost_usd, (int, float))
+                            else None),
                "checkpoints": _redact_value(checkpoints or []),
                "file_checkpoints": _serialize_file_checkpoints(
                    file_checkpoints),
@@ -6756,7 +6873,8 @@ def _session_save_kwargs(ctx, provider=None):
     return {"provider": getattr(provider, "name", None),
             "model": getattr(provider, "model", None),
             "usage": {"input": getattr(ctx, "usage_input", 0),
-                      "output": getattr(ctx, "usage_output", 0)}}
+                      "output": getattr(ctx, "usage_output", 0)},
+            "cost_usd": round(getattr(ctx, "session_cost_usd", 0.0), 4)}
 
 
 def load_session_data(name):
@@ -6799,6 +6917,8 @@ def restore_session_checkpoints(ctx, data):
     if isinstance(usage, dict):
         ctx.usage_input = int(usage.get("input") or 0)
         ctx.usage_output = int(usage.get("output") or 0)
+    if isinstance(data.get("cost_usd"), (int, float)):
+        ctx.session_cost_usd = float(data["cost_usd"])
     todos = []
     for item in data.get("todos") or []:
         if not isinstance(item, dict) or "text" not in item:
@@ -6923,11 +7043,14 @@ def render_session_markdown(data, name=None):
         lines.append("- Usage: %d input tokens, %d output tokens"
                      % (int(usage.get("input") or 0),
                         int(usage.get("output") or 0)))
-        # No price table exists in this repo, so no dollar figure is
-        # invented here; token totals are the recorded cost basis.
-        lines.append("- Cost: not recorded (no price table)")
     else:
         lines.append("- Usage: not recorded")
+    # Issue #41: the session payload carries the estimated spend priced
+    # by estimate_cost_usd; sessions saved before that have no cost key
+    # and say so instead of inventing a figure.
+    if isinstance(data.get("cost_usd"), (int, float)):
+        lines.append("- Cost: $%.4f estimated" % float(data["cost_usd"]))
+    else:
         lines.append("- Cost: not recorded")
     lines.append("")
     for message in data.get("messages") or []:
@@ -7698,6 +7821,11 @@ def validate_config_data(data, path=".nexvora.json"):
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 error(key, "a positive integer", value)
+    if "max_budget_usd" in data:
+        value = data["max_budget_usd"]
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or value <= 0):
+            error("max_budget_usd", "a positive number", value)
     if "auto_yes" in data and not isinstance(data["auto_yes"], bool):
         error("auto_yes", "a boolean", data["auto_yes"])
     if ("require_prior_read" in data
@@ -8245,13 +8373,15 @@ def build_system_prompt(ctx):
 class ReplSession:
     """Mutable state for one interactive REPL session."""
 
-    def __init__(self, provider, ctx, messages, system, commands, max_steps):
+    def __init__(self, provider, ctx, messages, system, commands, max_steps,
+                 max_budget_usd=None):
         self.provider = provider
         self.ctx = ctx
         self.messages = messages
         self.system = system
         self.commands = commands
         self.max_steps = max_steps
+        self.max_budget_usd = max_budget_usd
 
 
 def handle_repl_command(line, session, input_fn=None):
@@ -8723,6 +8853,8 @@ def _build_main_parser():
     ap.add_argument("--disallowed-tools", default=None, metavar="NAMES",
                     help="comma-separated tool names to remove from the full set (MCP tools by full name, e.g. mcp__docs__search)")
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
+    ap.add_argument("--max-budget-usd", type=float, default=None, metavar="USD",
+                    help="hard spending cap in USD for the session: the run stops cleanly with outcome budget_cap (exit 3) when estimated spend reaches it; same effect as max_budget_usd in .nexvora.json")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
     sp_group = ap.add_mutually_exclusive_group()
@@ -9082,6 +9214,19 @@ def main(argv=None):
         sys.stdout.flush()
     ctx.stream_fn = (lambda chunk: None) if json_mode else _stdout_stream
     max_steps = ns.max_steps or int(cfg.get("max_steps") or 40)
+    # Issue #41: --max-budget-usd beats the max_budget_usd config key;
+    # either must be a positive number, else this is a usage error.
+    max_budget_usd = (ns.max_budget_usd if ns.max_budget_usd is not None
+                      else cfg.get("max_budget_usd"))
+    if max_budget_usd is not None:
+        try:
+            max_budget_usd = float(max_budget_usd)
+        except (TypeError, ValueError):
+            max_budget_usd = None
+        if max_budget_usd is None or max_budget_usd <= 0:
+            print("error: --max-budget-usd / max_budget_usd must be a "
+                  "positive number", file=sys.stderr)
+            return 2
     if ns.rewind is not None:
         # No provider needed: rewinding is a local restore + fork.
         if ns.prompt:
@@ -9153,7 +9298,8 @@ def main(argv=None):
         print(json.dumps(spec, indent=2))
         return 0
     if ns.run_automations:
-        ran = run_due_automations(provider, ctx, system=system, max_steps=max_steps)
+        ran = run_due_automations(provider, ctx, system=system, max_steps=max_steps,
+                                  max_budget_usd=max_budget_usd)
         if not ran:
             print("No automations due.")
         for r in ran:
@@ -9185,9 +9331,15 @@ def main(argv=None):
         final_text = ""
         try:
             final_text = agent_turn(provider, ctx, messages, " ".join(ns.prompt),
-                                    max_steps=max_steps, system=system)
+                                    max_steps=max_steps, system=system,
+                                    max_budget_usd=max_budget_usd)
             outcome = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
             if outcome == TURN_STEP_CAP:
+                exit_code = EXIT_STEP_CAP
+            elif outcome == TURN_BUDGET_CAP:
+                # Issue #41: the budget cap shares the step cap's exit
+                # code (3) — the CLI contract already calls it the
+                # "step/budget cap" — and is a distinct outcome.
                 exit_code = EXIT_STEP_CAP
             elif outcome == TURN_MALFORMED_CALL:
                 exit_code = EXIT_PROVIDER_ERROR
@@ -9213,7 +9365,13 @@ def main(argv=None):
         if json_mode:
             print(json.dumps({"outcome": outcome, "exit_code": exit_code,
                               "text": final_text,
-                              "requeries": getattr(ctx, "last_turn_requeries", 0)}))
+                              "requeries": getattr(ctx, "last_turn_requeries", 0),
+                              "cost_usd": round(
+                                  getattr(ctx, "session_cost_usd", 0.0), 4)}))
+        elif outcome == TURN_BUDGET_CAP:
+            print("error: stopped after reaching the $%.2f budget cap "
+                  "(estimated spend $%.2f)"
+                  % (max_budget_usd, ctx.session_cost_usd), file=sys.stderr)
         elif exit_code == EXIT_STEP_CAP:
             print("error: stopped after %d steps without finishing"
                   % max_steps, file=sys.stderr)
@@ -9222,7 +9380,8 @@ def main(argv=None):
                   % MAX_REQUERIES, file=sys.stderr)
         return exit_code
 
-    session = ReplSession(provider, ctx, messages, system, commands, max_steps)
+    session = ReplSession(provider, ctx, messages, system, commands, max_steps,
+                          max_budget_usd=max_budget_usd)
     print("Interactive session. /help for commands.")
     while True:
         try:
@@ -9250,7 +9409,8 @@ def main(argv=None):
         ctx.agent = forced_agent
         try:
             agent_turn(session.provider, ctx, session.messages, line,
-                       max_steps=session.max_steps, system=session.system)
+                       max_steps=session.max_steps, system=session.system,
+                       max_budget_usd=session.max_budget_usd)
             save_session("last", session.messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
                          file_checkpoints=ctx.checkpoints,
