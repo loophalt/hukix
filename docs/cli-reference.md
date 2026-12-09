@@ -36,7 +36,7 @@ interactive session.
 | Flag | Argument | Default | Effect |
 |------|----------|---------|--------|
 | `--help` | — | — | Print the argparse help text and exit 0. |
-| `--json` | — | off | One-shot only: print a single JSON object `{"outcome", "exit_code", "text"}` instead of streaming output (see JSON output mode). Using it without a prompt is a usage error (exit 2). |
+| `--json` | — | off | One-shot only: print a single JSON object `{"outcome", "exit_code", "text", "cost_usd"}` instead of streaming output (see JSON output mode). Using it without a prompt is a usage error (exit 2). |
 | `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `NEXVORA_PROVIDER`. |
 | `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `NEXVORA_MODEL`. |
 | `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `nexvora config validate`. |
@@ -48,6 +48,7 @@ interactive session.
 | `--continue` | — | off | Resume the most recent session for this project directory. Mutually exclusive with `--resume`. |
 | `--rewind` | optional checkpoint `ID` | — | List conversation checkpoints in the saved session (`--resume NAME` picks another, default `last`); with an `ID`, restore messages and files to that checkpoint, save the result as a new fork session, and exit. |
 | `--max-steps` | integer | `40` | Max model/tool steps per turn. Overrides the `max_steps` config key. |
+| `--max-budget-usd` | number (USD) | none | Hard spending cap for the session: the run stops cleanly with outcome `budget_cap` (exit 3) when estimated spend reaches it. Overrides the `max_budget_usd` config key. |
 | `--shell-timeout` | integer (seconds) | `300` | Shell command timeout in seconds. Overrides the `shell_timeout` config key. |
 | `--scanner` | path | auto-detected | Path to `loophalt.py` for the built-in security scan. Overrides `LOOPHALT_SCANNER`. |
 | `--system-prompt` | `TEXT` | built-in prompt | Replace the built-in system prompt with `TEXT` (project memory, skills and any appended prompt still follow it). Mutually exclusive with `--system-prompt-file`. |
@@ -113,6 +114,7 @@ file with `nexvora config validate`.
 | `provider` | string, one of the `--provider` choices | auto-detected from the API keys present | Model provider for the project. The `--provider` flag overrides it. |
 | `model` | non-empty string | provider default | Model name for the project. The `--model` flag overrides it. |
 | `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
+| `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage. The `--max-budget-usd` flag overrides it. |
 | `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
 | `max_tool_output_chars` | positive integer | `8000` | Max characters of a tool result kept in the transcript; longer output is spilled to a file and only its head and tail reach the model. |
 | `auto_yes` | boolean | `false` | Auto-approve shell commands. The `--yes` flag has the same effect. |
@@ -178,8 +180,9 @@ same way the terminal display strips them.
 
 Sessions saved before provider/model/usage were recorded export with
 `unknown` / `not recorded` header fields. Token totals are reported
-as recorded; no dollar cost is shown, because the repo has no price
-table to compute one from.
+as recorded; the header also shows the estimated session spend in USD
+when the session recorded one (priced from the token usage), and
+`not recorded` for sessions saved before that.
 
 ## Session search
 
@@ -281,6 +284,7 @@ to tell success from failure without parsing output.
 | 1 | `provider_error` | The provider call failed (network error, API error, or the response stream was cut off). |
 | 2 | — | Usage or config error (bad flag, invalid `.nexvora.json`, missing API key). |
 | 3 | `step_cap` | The turn stopped after `--max-steps` without finishing. Raise `--max-steps` or split the task and retry. |
+| 3 | `budget_cap` | The turn stopped because estimated spend reached `--max-budget-usd` / `max_budget_usd`. The work done so far is preserved; raise the cap or split the task and retry. |
 | 130 | `interrupted` | The user pressed Ctrl-C during the run (the usual shell convention for SIGINT). |
 
 Interactive sessions always exit 0 on a clean `/exit` or EOF; these codes
@@ -298,8 +302,9 @@ nothing else, so it is safe to parse in scripts:
 ```
 
 The `outcome` field carries the same value as the exit-code table above
-(`completed`, `provider_error`, `step_cap`, `interrupted`); `exit_code`
+(`completed`, `provider_error`, `step_cap`, `budget_cap`, `interrupted`); `exit_code`
 is the matching numeric code and `text` is the agent's final message
-(empty when the run failed before producing one). Human-readable output
+(empty when the run failed before producing one). `cost_usd` is the
+estimated session spend in USD (0.0 when nothing was spent). Human-readable output
 (the banner, the agent's working notes, error messages) goes to stderr
 in this mode.
