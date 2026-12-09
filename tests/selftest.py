@@ -2064,7 +2064,7 @@ class TestSessionExport(unittest.TestCase):
                        "- Provider: mock", "- Model: mock-model",
                        "- Project: %s" % self.root,
                        "- Usage: 120 input tokens, 45 output tokens",
-                       "- Cost: not recorded (no price table)",
+                       "- Cost: not recorded",
                        "## User", "Build the thing.",
                        "## Assistant", "On it.", "Done.",
                        "### Tool call: `run_shell`",
@@ -6434,6 +6434,161 @@ class TestOneShotExitCodes(unittest.TestCase):
         la.agent_turn(_LoopingProvider(), ctx2, [], "hi", max_steps=2)
         self.assertEqual(ctx2.last_turn_outcome, "step_cap")
 
+
+
+class _ExpensiveProvider:
+    """Scripted provider whose first call is expensive (usage priced by
+    the fallback rates) and whose second call finishes the turn."""
+    name = "mock"
+    model = "mock-1"
+
+    def __init__(self):
+        self.calls = 0
+
+    def chat(self, system, messages):
+        self.calls += 1
+        if self.calls == 1:
+            return {"text": "Writing.", "tool_calls": [
+                call("1", "write_file", {"path": "app.py",
+                                         "content": "x = 1\n"})],
+                    # fallback rates ($3 in / $15 out per 1M): $0.30 + $0.75
+                    "usage": {"input": 100000, "output": 50000}}
+        return {"text": "done", "tool_calls": []}
+
+
+class TestMaxBudgetUsd(unittest.TestCase):
+    """--max-budget-usd (fixes #41): hard spending cap for unattended runs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_main(self, provider, argv):
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_estimate_cost_usd(self):
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 0, "claude-sonnet-4-5"), 3.0)
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(0, 1_000_000, "gpt-4.1"), 8.0)
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1_000_000, 1_000_000,
+                                 "gemini-3-flash-preview"), 3.5)
+        # An unlisted hosted model uses the highest listed rates.
+        self.assertAlmostEqual(
+            la.estimate_cost_usd(1000, 1000, "some-future-model"), 0.018)
+        # Local runtimes bill nothing.
+        self.assertEqual(
+            la.estimate_cost_usd(10_000_000, 10_000_000,
+                                 "qwen2.5-coder", "ollama"), 0.0)
+        self.assertEqual(la.estimate_cost_usd(0, 0, "claude-sonnet-4-5"), 0.0)
+
+    def test_budget_cap_stops_turn_mid_turn(self):
+        provider = _ExpensiveProvider()
+        final = la.agent_turn(provider, self.ctx, [], "go",
+                              max_budget_usd=1.0)
+        self.assertEqual(self.ctx.last_turn_outcome, "budget_cap")
+        # The expensive call ran, but the turn stopped before the
+        # finishing call: partial work is preserved.
+        self.assertEqual(provider.calls, 1)
+        self.assertTrue((self.root / "app.py").is_file())
+        self.assertAlmostEqual(self.ctx.session_cost_usd, 1.05)
+        self.assertIn("budget cap", "\n".join(self.printed))
+
+    def test_budget_cap_warns_at_80_percent(self):
+        provider = ScriptedProvider([
+            {"text": "Writing.", "tool_calls": [
+                call("1", "write_file", {"path": "app.py",
+                                         "content": "x = 1\n"})],
+             # $0.30 + $0.30 = $0.60: 85% of the $0.70 cap.
+             "usage": {"input": 100000, "output": 20000}},
+            {"text": "done", "tool_calls": [],
+             "usage": {"input": 100, "output": 10}},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "go",
+                              max_budget_usd=0.70)
+        self.assertEqual(final, "done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        self.assertEqual(provider.calls, 2)
+        self.assertIn("budget warning", "\n".join(self.printed))
+
+    def test_budget_cap_already_reached_makes_no_call(self):
+        provider = _CompletingProvider()
+        self.ctx.session_cost_usd = 5.0
+        la.agent_turn(provider, self.ctx, [], "go", max_budget_usd=1.0)
+        self.assertEqual(self.ctx.last_turn_outcome, "budget_cap")
+        self.assertIn("budget cap", "\n".join(self.printed))
+
+    def test_budget_cap_exit_code_3_and_json(self):
+        rc, _out, err = self._run_main(
+            _ExpensiveProvider(), ["--max-budget-usd", "1", "do it"])
+        self.assertEqual(rc, 3)
+        self.assertIn("budget cap", err)
+        rc, out, _err = self._run_main(
+            _ExpensiveProvider(),
+            ["--json", "--max-budget-usd", "1", "do it"])
+        self.assertEqual(rc, 3)
+        data = json.loads(out)
+        self.assertEqual(data["outcome"], "budget_cap")
+        self.assertEqual(data["exit_code"], 3)
+        self.assertAlmostEqual(data["cost_usd"], 1.05)
+
+    def test_budget_cap_flag_rejects_bad_values(self):
+        rc, _out, err = self._run_main(
+            _CompletingProvider(), ["--max-budget-usd", "0", "do it"])
+        self.assertEqual(rc, 2)
+        self.assertIn("max-budget-usd", err)
+
+    def test_max_budget_usd_config_validation(self):
+        self.assertIn("max_budget_usd", la.CONFIG_KEYS)
+        warnings, errors = la.validate_config_data({"max_budget_usd": 2.5},
+                                                   "x")
+        self.assertEqual(errors, [])
+        for bad in (0, -1, "x", True):
+            _warnings, errors = la.validate_config_data(
+                {"max_budget_usd": bad}, "x")
+            self.assertTrue(errors, bad)
+
+    def test_session_cost_restored_on_resume(self):
+        la.save_session("budget", [{"role": "user", "content": "hi"}],
+                        root=str(self.root), cost_usd=1.05)
+        data = la.load_session_data("budget")
+        self.assertEqual(data["cost_usd"], 1.05)
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None)
+        la.restore_session_checkpoints(ctx, data)
+        self.assertAlmostEqual(ctx.session_cost_usd, 1.05)
+        self.assertIn("$1.0500 estimated",
+                      la.render_session_markdown(data))
+
+    def test_child_agent_shares_remaining_budget(self):
+        # The parent spends nothing itself; the child crosses the
+        # remaining $1.00 cap on its first call and its spend counts
+        # against the parent session afterwards.
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "spawn_agent",
+                     {"task": "write app.py", "max_steps": 5})]},
+            {"text": "Writing.", "tool_calls": [
+                call("2", "write_file", {"path": "app.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 100000, "output": 50000}},
+            {"text": "done", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "go", max_budget_usd=1.0)
+        self.assertEqual(self.ctx.last_turn_outcome, "budget_cap")
+        self.assertAlmostEqual(self.ctx.session_cost_usd, 1.05)
+        self.assertTrue((self.root / "app.py").is_file())
 
 
 class _GarbageThenValidProvider:
