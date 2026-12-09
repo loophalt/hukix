@@ -7342,5 +7342,335 @@ class TestAutoMemory(unittest.TestCase):
         self.assertIn("plan mode", result)
         self.assertEqual(la.load_auto_memory(self.root), [])
 
+class TestCostAccounting(unittest.TestCase):
+    # Issue #35: session cost accounting — a built-in price table
+    # (overridable in config) converts usage to an estimated USD
+    # figure; the per-turn line and the session summary show tokens
+    # and cost side by side; spend accumulates across compaction and
+    # sub-agent runs.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_anthropic_arithmetic_with_cached_tokens(self):
+        # 1M in (100k cached) + 500k out on Sonnet 4.5 ($3/$15,
+        # cached $0.30): (900k*3 + 100k*0.30 + 500k*15) / 1M.
+        cost = la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 1_000_000, "output": 500_000, "cached_input": 100_000})
+        self.assertAlmostEqual(cost, 10.23)
+
+    def test_openai_arithmetic_with_cached_tokens(self):
+        # gpt-4.1 ($2/$8, cached $0.50): (800k*2 + 200k*0.50 + 250k*8) / 1M.
+        cost = la.estimate_cost(
+            "openai", "gpt-4.1",
+            {"input": 1_000_000, "output": 250_000, "cached_input": 200_000})
+        self.assertAlmostEqual(cost, 3.70)
+
+    def test_gemini_arithmetic_with_cached_tokens(self):
+        # gemini-2.5-flash ($0.30/$2.50, cached $0.03).
+        cost = la.estimate_cost(
+            "gemini", "gemini-2.5-flash",
+            {"input": 2_000_000, "output": 1_000_000, "cached_input": 1_000_000})
+        self.assertAlmostEqual(cost, 2.83)
+
+    def test_other_providers_and_local_models_are_free(self):
+        self.assertAlmostEqual(la.estimate_cost(
+            "groq", "openai/gpt-oss-120b",
+            {"input": 1_000_000, "output": 1_000_000}), 0.90)
+        self.assertAlmostEqual(la.estimate_cost(
+            "moonshot", "kimi-k3",
+            {"input": 1_000_000, "output": 1_000_000, "cached_input": 500_000}),
+            2.875)
+        self.assertAlmostEqual(la.estimate_cost(
+            "mistral", "codestral-latest",
+            {"input": 1_000_000, "output": 1_000_000}), 0.80)
+        for provider in ("ollama", "lmstudio", "llamacpp", "vllm"):
+            self.assertEqual(la.estimate_cost(
+                provider, "whatever-is-loaded",
+                {"input": 1_000_000, "output": 1_000_000}), 0.0)
+
+    def test_unknown_model_cost_is_none(self):
+        self.assertIsNone(la.estimate_cost(
+            "anthropic", "claude-not-a-model",
+            {"input": 1000, "output": 1000}))
+        self.assertIsNone(la.estimate_cost(
+            "openrouter", "some-vendor/some-model",
+            {"input": 1000, "output": 1000}))
+        self.assertIsNone(la.estimate_cost(
+            "openai-compatible", "unknown-model",
+            {"input": 1000, "output": 1000}))
+        # OpenRouter ":free" models cost nothing.
+        self.assertEqual(la.estimate_cost(
+            "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free",
+            {"input": 1000, "output": 1000}), 0.0)
+
+    def test_config_override_wins(self):
+        pricing = {"anthropic/claude-sonnet-4-5":
+                   {"input": 10.0, "output": 20.0, "cached_input": 1.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 1_000_000, "output": 0}, pricing), 10.0)
+        # A provider-wide override prices every model of that provider.
+        pricing = {"openai": {"input": 1.0, "output": 1.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "openai", "gpt-4.1",
+            {"input": 1_000_000, "output": 1_000_000}, pricing), 2.0)
+        # An override can also price a model the table does not know.
+        pricing = {"mock/mock-model": {"input": 1.0, "output": 2.0}}
+        self.assertAlmostEqual(la.estimate_cost(
+            "mock", "mock-model",
+            {"input": 1_000_000, "output": 1_000_000}, pricing), 3.0)
+
+    def test_cached_tokens_clamped_to_input(self):
+        # A provider reporting more cached than input tokens must not
+        # produce a negative full-price count.
+        cost = la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5",
+            {"input": 100, "output": 0, "cached_input": 500})
+        self.assertAlmostEqual(cost, 100 * 0.30 / 1_000_000)
+
+    def test_dated_model_id_prices_as_undated(self):
+        self.assertAlmostEqual(la.estimate_cost(
+            "anthropic", "claude-sonnet-4-5-20250929",
+            {"input": 1_000_000, "output": 0}), 3.0)
+
+    def test_anthropic_chat_reports_cached_input(self):
+        payload = {"content": [{"type": "text", "text": "hi"}],
+                   "usage": {"input_tokens": 1000, "output_tokens": 200,
+                             "cache_read_input_tokens": 400}}
+        with patch.object(la, "_http_json", return_value=payload):
+            out = la.AnthropicProvider("k", "claude-sonnet-4-5").chat("sys", [])
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_openai_chat_reports_cached_input(self):
+        payload = {"choices": [{"message": {"content": "hi"}}],
+                   "usage": {"prompt_tokens": 1000, "completion_tokens": 200,
+                             "prompt_tokens_details": {"cached_tokens": 400}}}
+        with patch.object(la, "_http_json", return_value=payload):
+            out = la.OpenAIProvider("k", "gpt-4.1").chat("sys", [])
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_gemini_parse_reports_cached_input(self):
+        data = {"candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+                "usageMetadata": {"promptTokenCount": 1000,
+                                  "candidatesTokenCount": 200,
+                                  "cachedContentTokenCount": 400}}
+        out = la.GeminiProvider("k", "gemini-2.5-flash")._parse(data)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_anthropic_stream_reports_cached_input(self):
+        events = [
+            {"type": "message_start",
+             "message": {"usage": {"input_tokens": 1000,
+                                   "cache_read_input_tokens": 400}}},
+            {"type": "content_block_start", "content_block": {"type": "text"}},
+            {"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "hi"}},
+            {"type": "content_block_stop"},
+            {"type": "message_delta", "usage": {"output_tokens": 200}},
+        ]
+        out = la.AnthropicProvider("k", "m")._parse_stream(events, lambda t: None)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def test_openai_stream_reports_cached_input(self):
+        events = [
+            {"choices": [{"delta": {"content": "hi"}}]},
+            {"choices": [], "usage": {"prompt_tokens": 1000,
+                                      "completion_tokens": 200,
+                                      "prompt_tokens_details": {"cached_tokens": 400}}},
+        ]
+        out = la.OpenAIProvider("k", "m")._parse_stream(events, lambda t: None)
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 200, "cached_input": 400})
+
+    def _priced_provider(self, usage):
+        provider = ScriptedProvider(
+            [{"text": "ok", "tool_calls": [], "usage": usage}])
+        provider.name = "anthropic"
+        provider.model = "claude-sonnet-4-5"
+        return provider
+
+    def test_agent_turn_line_shows_tokens_and_cost(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        la.agent_turn(self._priced_provider(
+            {"input": 100, "output": 10, "cached_input": 40}),
+            ctx, [], "hello")
+        self.assertEqual(lines, ["ok", "[tokens: 100 in (40 cached) / 10 out"
+                                       " · est. cost $0.0003]"])
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (100, 10, 40))
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.000342)
+
+    def test_agent_turn_line_shows_unknown_cost(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        provider = ScriptedProvider(
+            [{"text": "ok", "tool_calls": [],
+              "usage": {"input": 11, "output": 4}}])
+        la.agent_turn(provider, ctx, [], "hello")
+        self.assertIn("[tokens: 11 in / 4 out · est. cost unknown"
+                      " (some usage unpriced)]", lines)
+        self.assertIsNone(ctx.usage_cost_usd)
+        self.assertEqual(ctx.usage_unpriced, 1)
+
+    def test_sub_agent_spend_rolls_into_parent(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        ctx.provider = self._priced_provider(
+            {"input": 1000, "output": 200, "cached_input": 400})
+        result = la._run_child_agent(ctx, "do the thing", 5)
+        self.assertEqual(result, "ok")
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (1000, 200, 400))
+        # (600*3 + 400*0.30 + 200*15) / 1M.
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.00492)
+
+    def test_compaction_spend_is_counted(self):
+        lines = []
+        ctx = la.Context(self.tmp, print_fn=lines.append)
+        provider = ScriptedProvider(
+            [{"text": "summary", "tool_calls": [],
+              "usage": {"input": 500, "output": 100, "cached_input": 200}}])
+        provider.name = "anthropic"
+        provider.model = "claude-sonnet-4-5"
+        messages = [{"role": "user", "content": "message %d" % i}
+                    for i in range(15)]
+        self.assertTrue(la._compact_context(provider, "sys", messages,
+                                            budget=0, ctx=ctx))
+        self.assertEqual(len(messages), 13)
+        self.assertEqual((ctx.usage_input, ctx.usage_output,
+                          ctx.usage_cached_input), (500, 100, 200))
+        self.assertAlmostEqual(ctx.usage_cost_usd, 0.00246)
+
+    def test_cost_command_and_session_summary(self):
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        self.assertIsNone(la.session_usage_line(ctx))
+        ctx.usage_input, ctx.usage_output = 1000, 500
+        ctx.usage_cached_input = 100
+        ctx.usage_cost_usd = 0.011
+        self.assertEqual(
+            la.session_usage_line(ctx),
+            "Session: 1000 in (100 cached) / 500 out · est. cost $0.0110")
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [], "sys", {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/cost", session))
+        self.assertIn("Session: 1000 in (100 cached) / 500 out"
+                      " · est. cost $0.0110", out.getvalue())
+        fresh = la.Context(self.tmp, print_fn=lambda *a: None)
+        session2 = la.ReplSession(provider, fresh, [], "sys", {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/cost", session2))
+        self.assertIn("No usage recorded yet", out.getvalue())
+
+    def test_save_restore_roundtrip_keeps_cost(self):
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        ctx.note_usage("anthropic", "claude-sonnet-4-5",
+                       {"input": 1000, "output": 200, "cached_input": 400})
+        la.save_session("costed", [{"role": "user", "content": "hi"}],
+                        root=self.root, provider="anthropic",
+                        model="claude-sonnet-4-5",
+                        usage={"input": ctx.usage_input,
+                               "output": ctx.usage_output,
+                               "cached_input": ctx.usage_cached_input,
+                               "cost_usd": ctx.usage_cost_usd})
+        data = la.load_session_data("costed")
+        self.assertEqual(data["usage"]["cached_input"], 400)
+        self.assertAlmostEqual(data["usage"]["cost_usd"], 0.00492)
+        restored = la.Context(self.tmp, print_fn=lambda *a: None)
+        la.restore_session_checkpoints(restored, data)
+        self.assertEqual((restored.usage_input, restored.usage_output,
+                          restored.usage_cached_input), (1000, 200, 400))
+        self.assertAlmostEqual(restored.usage_cost_usd, 0.00492)
+
+    def test_export_shows_recorded_and_estimated_cost(self):
+        text = la.render_session_markdown(
+            {"saved_at": "2026-12-09T08:00:00", "provider": "anthropic",
+             "model": "claude-sonnet-4-5", "root": str(self.root),
+             "usage": {"input": 1000, "output": 200, "cached_input": 400,
+                       "cost_usd": 0.00492},
+             "messages": [{"role": "user", "content": "hi"}]}, name="work")
+        self.assertIn("- Usage: 1000 input tokens (400 cached),"
+                      " 200 output tokens", text)
+        self.assertIn("- Cost: $0.0049 estimated (recorded during"
+                      " the session)", text)
+        # No recorded cost: price the recorded usage from the table.
+        text = la.render_session_markdown(
+            {"provider": "anthropic", "model": "claude-sonnet-4-5",
+             "usage": {"input": 1_000_000, "output": 0},
+             "messages": []}, name="old")
+        self.assertIn("- Cost: $3.00 estimated (from recorded usage"
+                      " at list prices)", text)
+        # Unpriced usage still says so plainly.
+        text = la.render_session_markdown(
+            {"provider": "mock", "model": "mock-model",
+             "usage": {"input": 120, "output": 45, "cost_unknown": True},
+             "messages": []}, name="unpriced")
+        self.assertIn("- Cost: not recorded (some usage has no price)", text)
+
+    def test_pricing_config_validation(self):
+        _w, errors = la.validate_config_data(
+            {"pricing": {"anthropic/claude-sonnet-4-5":
+                         {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+                         "openai": {"input": 2, "output": 8}}})
+        self.assertEqual(errors, [])
+        for bad in ({"pricing": "nope"},
+                    {"pricing": {"anthropic/x": {"input": -1, "output": 1}}},
+                    {"pricing": {"anthropic/x": {"input": 1}}},
+                    {"pricing": {"anthropic/x": {"input": 1, "output": "free"}}},
+                    {"pricing": {"anthropic/x": {"input": 1, "output": 2,
+                                                 "cached_input": -0.1}}}):
+            _w, errors = la.validate_config_data(bad)
+            self.assertTrue(errors, bad)
+        warnings, errors = la.validate_config_data(
+            {"pricing": {"nope/x": {"input": 1, "output": 1}}})
+        self.assertEqual(errors, [])
+        self.assertTrue(warnings)
+        (self.root / ".nexvora.json").write_text(json.dumps(
+            {"pricing": {"mock/mock-model": {"input": 1.0, "output": 2.0}}}),
+            encoding="utf-8")
+        cfg = la.load_config(self.root)
+        self.assertEqual(cfg["pricing"],
+                         {"mock/mock-model": {"input": 1.0, "output": 2.0}})
+
+    def test_main_threads_pricing_into_context(self):
+        (self.root / ".nexvora.json").write_text(json.dumps(
+            {"pricing": {"mock/mock-model": {"input": 1.0, "output": 2.0}}}),
+            encoding="utf-8")
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, prompt, **kwargs):
+            seen["ctx"] = ctx
+            return "done"
+
+        provider = _CompletingProvider()
+        with patch.object(la, "make_provider", return_value=provider), \
+                patch.object(la, "agent_turn", fake_turn):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = la.main(["--cwd", str(self.root), "do it"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["ctx"].pricing,
+                         {"mock/mock-model": {"input": 1.0, "output": 2.0}})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
