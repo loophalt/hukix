@@ -57,6 +57,7 @@ import mimetypes
 import os
 import queue
 import random
+import secrets
 import re
 import shlex
 import shutil
@@ -69,7 +70,9 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 VERSION = "0.10.7"
@@ -4020,15 +4023,29 @@ def run_tool(ctx, name, args):
 #                            "timeout": 30},
 #                   "remote": {"url": "https://mcp.example.com/mcp",
 #                              "transport": "streamable-http",  # or "sse"
-#                              "headers": {"Authorization": "Bearer ..."},
-#                              "timeout": 30}}
+#                              "headers": {"X-Api-Key": "..."},
+#                              "timeout": 30},
+#                   "hosted": {"url": "https://mcp.example.com/mcp",
+#                              "oauth": {"client_id": "...",
+#                                        "authorization_url": "https://.../authorize",
+#                                        "token_url": "https://.../token",
+#                                        "scope": "mcp"}}}
 # Their tools appear as mcp__<server>__<tool> alongside the built-ins.
 # "timeout" is the per-call limit in seconds (default 60); a call that
 # exceeds it fails with a model-readable error naming the server and
 # tool. A crashed stdio server is restarted once automatically; if it
 # crashes again it is marked down and its tools are withdrawn. Server
 # stderr goes to a per-server temp log (nexvora-mcp-<name>-stderr.log).
-# Remote servers use the same registration and dispatch: streamable
+# A remote server may instead declare "oauth" (issue #64): run
+# `nexvora mcp login <name>` once to do the authorisation-code flow
+# (with PKCE) in the browser; the token is stored in the credential
+# store (~/.nexvora/credentials.json, mode 0600 — never in project
+# config), sent as a Bearer header, and refreshed once on a 401
+# before the server reports a clear "run login again" error.
+# `nexvora mcp logout <name>` removes the stored token. A client
+# secret, when the provider requires one, is read from the
+# environment variable named by "client_secret_env", never from
+# config. Remote servers use the same registration and dispatch: streamable
 # HTTP POSTs JSON-RPC to the URL and accepts a plain JSON reply or an
 # SSE stream of frames; the legacy "sse" transport opens a GET event
 # stream, learns the message endpoint from it, and POSTs requests
@@ -4339,6 +4356,329 @@ class McpServer:
 MCP_HTTP_TRANSPORTS = ("streamable-http", "sse")
 
 
+# --------------------------------------------------------------------------
+# MCP OAuth (issue #64): authorisation-code flow for remote servers.
+#
+# The project config (.nexvora.json) only declares *how* to log in
+# (client id, endpoints, scope). Tokens live in the credential store
+# at ~/.nexvora/credentials.json (override with
+# NEXVORA_CREDENTIALS_FILE), written atomically with mode 0600, and
+# are never written to project config or printed.
+# --------------------------------------------------------------------------
+
+MCP_OAUTH_LOGIN_TIMEOUT = 300  # seconds to finish the browser flow
+
+
+def _mcp_credentials_path(path=None):
+    if path:
+        return Path(path)
+    env = os.environ.get("NEXVORA_CREDENTIALS_FILE")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".nexvora" / "credentials.json"
+
+
+def _load_mcp_credentials(path=None):
+    """Whole credential-store dict; {} when missing or unreadable."""
+    p = _mcp_credentials_path(path)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_mcp_credentials(data, path=None):
+    p = _mcp_credentials_path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(p.parent), 0o700)
+    except OSError:
+        pass
+    _atomic_write_text(p, json.dumps(data, indent=1) + "\n")
+    try:
+        os.chmod(str(p), 0o600)
+    except OSError:
+        pass
+    return p
+
+
+def _get_mcp_oauth_token(name, path=None):
+    record = (_load_mcp_credentials(path).get("mcp_oauth") or {}).get(name)
+    return record if isinstance(record, dict) and record.get("access_token") else None
+
+
+def _store_mcp_oauth_token(name, record, path=None):
+    data = _load_mcp_credentials(path)
+    data.setdefault("mcp_oauth", {})[name] = record
+    return _write_mcp_credentials(data, path)
+
+
+def _delete_mcp_oauth_token(name, path=None):
+    """Remove a stored token. Returns True when one was present."""
+    data = _load_mcp_credentials(path)
+    tokens = data.get("mcp_oauth") or {}
+    if name not in tokens:
+        return False
+    del tokens[name]
+    data["mcp_oauth"] = tokens
+    _write_mcp_credentials(data, path)
+    return True
+
+
+def _oauth_client_secret(oauth_cfg):
+    env_name = (oauth_cfg or {}).get("client_secret_env")
+    if not env_name:
+        return None
+    secret = os.environ.get(env_name)
+    if not secret:
+        raise ToolError(
+            "MCP OAuth: environment variable %s (named by "
+            "client_secret_env) is not set" % env_name)
+    return secret
+
+
+def _oauth_token_request(token_url, form, timeout=30, urlopen=None):
+    """POST a form to a token endpoint; return the token record.
+
+    The record is what the credential store keeps: access_token,
+    refresh_token (when issued), token_type, scope and expires_at
+    (epoch seconds, when the provider gave expires_in).
+    """
+    data = urllib.parse.urlencode(form).encode("utf-8")
+    req = urllib.request.Request(
+        token_url, data=data, method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json",
+                 "User-Agent": "nexvora/%s" % VERSION})
+    opener = urlopen or urllib.request.urlopen
+    try:
+        with opener(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:300]
+        raise ToolError("MCP OAuth token endpoint %s answered HTTP %d%s"
+                        % (token_url, e.code,
+                           (": %s" % detail) if detail.strip() else ""))
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as e:
+        raise ToolError("MCP OAuth token endpoint %s unreachable: %s"
+                        % (token_url, getattr(e, "reason", e)))
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        raise ToolError("MCP OAuth token endpoint %s sent a non-JSON "
+                        "response" % token_url)
+    if not isinstance(payload, dict) or not payload.get("access_token"):
+        raise ToolError("MCP OAuth token endpoint %s sent no access_token"
+                        % token_url)
+    record = {"access_token": payload["access_token"],
+              "token_type": payload.get("token_type") or "Bearer"}
+    if payload.get("refresh_token"):
+        record["refresh_token"] = payload["refresh_token"]
+    if payload.get("scope"):
+        record["scope"] = payload["scope"]
+    try:
+        expires_in = float(payload.get("expires_in"))
+    except (TypeError, ValueError):
+        expires_in = None
+    if expires_in:
+        record["expires_at"] = time.time() + expires_in
+    return record
+
+
+def _refresh_mcp_oauth_token(name, oauth_cfg, record, path=None,
+                             urlopen=None, timeout=30):
+    """Exchange the stored refresh token for a fresh access token.
+
+    Stores and returns the new record (keeping the old refresh token
+    when the provider does not rotate it). Raises ToolError when
+    there is nothing to refresh with or the endpoint refuses.
+    """
+    refresh = (record or {}).get("refresh_token")
+    if not refresh:
+        raise ToolError("no refresh token stored for MCP server '%s'" % name)
+    form = {"grant_type": "refresh_token",
+            "refresh_token": refresh,
+            "client_id": oauth_cfg.get("client_id") or ""}
+    secret = _oauth_client_secret(oauth_cfg)
+    if secret:
+        form["client_secret"] = secret
+    new = _oauth_token_request(oauth_cfg.get("token_url") or "", form,
+                               timeout=timeout, urlopen=urlopen)
+    new.setdefault("refresh_token", refresh)
+    _store_mcp_oauth_token(name, new, path)
+    return new
+
+
+def _oauth_config_errors(name, oauth_cfg):
+    """Human-readable problems with an oauth config block (may be [])."""
+    if not isinstance(oauth_cfg, dict):
+        return ["MCP server '%s': oauth must be an object" % name]
+    problems = []
+    for key in ("client_id", "authorization_url", "token_url"):
+        value = oauth_cfg.get(key)
+        if not isinstance(value, str) or not value.strip():
+            problems.append(
+                "MCP server '%s': oauth.%s is required" % (name, key))
+    for key in ("authorization_url", "token_url"):
+        value = oauth_cfg.get(key)
+        if isinstance(value, str) and value.strip() and not re.match(
+                r"^https?://", value):
+            problems.append(
+                "MCP server '%s': oauth.%s must be an http(s) URL"
+                % (name, key))
+    return problems
+
+
+def mcp_oauth_login(name, server_cfg, credentials_path=None,
+                    open_browser=None, print_fn=print, urlopen=None,
+                    timeout=MCP_OAUTH_LOGIN_TIMEOUT):
+    """Run the authorisation-code flow for one remote MCP server.
+
+    Opens the provider's authorisation page (PKCE S256 + state),
+    waits on a loopback redirect for the code, exchanges it at the
+    token endpoint and stores the token in the credential store.
+    Returns the stored record. `open_browser` is injectable for
+    tests; pass a no-op to print the URL only.
+    """
+    import http.server
+    oauth_cfg = (server_cfg or {}).get("oauth") or {}
+    problems = _oauth_config_errors(name, oauth_cfg)
+    if problems:
+        raise ToolError("; ".join(problems))
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode("ascii")).digest()
+    ).decode("ascii").rstrip("=")
+    state = secrets.token_urlsafe(32)
+    result = {}
+
+    class _Callback(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            body = ("<html><body><h1>Nexvora MCP login</h1>"
+                    "<p>You can close this tab and return to the "
+                    "terminal.</p></body></html>").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            # Publish only after answering, so server_close cannot
+            # race the response.
+            result.update({k: v[0] for k, v in query.items() if v})
+
+    port = oauth_cfg.get("redirect_port") or 0
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)),
+                                             _Callback)
+    server.daemon_threads = True
+    try:
+        redirect_uri = "http://127.0.0.1:%d/callback" % server.server_address[1]
+        params = {"response_type": "code",
+                  "client_id": oauth_cfg["client_id"],
+                  "redirect_uri": redirect_uri,
+                  "state": state,
+                  "code_challenge": challenge,
+                  "code_challenge_method": "S256"}
+        if oauth_cfg.get("scope"):
+            params["scope"] = oauth_cfg["scope"]
+        sep = "&" if "?" in oauth_cfg["authorization_url"] else "?"
+        auth_url = (oauth_cfg["authorization_url"] + sep
+                    + urllib.parse.urlencode(params))
+        print_fn("Open this URL to authorise MCP server '%s':\n%s"
+                 % (name, auth_url))
+        opener = open_browser if open_browser is not None else webbrowser.open
+        try:
+            opener(auth_url)
+        except Exception:
+            pass  # the printed URL still works by hand
+        # Short accept timeout: handle_request returns after spawning
+        # the handler thread, so poll `result` against the deadline
+        # instead of blocking for the whole login window.
+        server.timeout = 0.5
+        deadline = time.monotonic() + timeout
+        while not result and time.monotonic() < deadline:
+            server.handle_request()
+    finally:
+        server.server_close()
+    if not result:
+        raise ToolError("MCP OAuth login for '%s' timed out waiting for "
+                        "the browser redirect" % name)
+    if result.get("error"):
+        raise ToolError("MCP OAuth login for '%s' was refused: %s"
+                        % (name, result.get("error_description")
+                           or result["error"]))
+    if result.get("state") != state:
+        raise ToolError("MCP OAuth login for '%s': state mismatch — "
+                        "possible CSRF, login aborted" % name)
+    code = result.get("code")
+    if not code:
+        raise ToolError("MCP OAuth login for '%s': redirect carried no "
+                        "authorisation code" % name)
+    form = {"grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": oauth_cfg["client_id"],
+            "code_verifier": verifier}
+    secret = _oauth_client_secret(oauth_cfg)
+    if secret:
+        form["client_secret"] = secret
+    record = _oauth_token_request(oauth_cfg["token_url"], form,
+                                  urlopen=urlopen)
+    path = _store_mcp_oauth_token(name, record, credentials_path)
+    print_fn("MCP '%s': logged in — token stored in %s" % (name, path))
+    return record
+
+
+def mcp_oauth_logout(name, credentials_path=None):
+    """Remove the stored token for a server. True when one existed."""
+    return _delete_mcp_oauth_token(name, credentials_path)
+
+
+def run_mcp_auth_command(action, server, cwd=".", print_fn=print,
+                         open_browser=None):
+    """`nexvora mcp login|logout <server>`; returns an exit code."""
+    try:
+        config = load_config(cwd)
+    except ToolError as e:
+        print_fn("error: %s" % e)
+        return 2
+    servers = config.get("mcp_servers") or {}
+    cfg = servers.get(server)
+    if action == "logout":
+        if mcp_oauth_logout(server):
+            print_fn("MCP '%s': logged out — stored token removed" % server)
+        else:
+            print_fn("MCP '%s': no stored token to remove" % server)
+        return 0
+    if cfg is None:
+        known = ", ".join(sorted(servers)) or "(none configured)"
+        print_fn("error: no MCP server named '%s' in .nexvora.json "
+                 "(configured: %s)" % (server, known))
+        return 2
+    if not cfg.get("url") or not cfg.get("oauth"):
+        print_fn("error: MCP server '%s' has no oauth config — add an "
+                 "\"oauth\" block (client_id, authorization_url, "
+                 "token_url) to its entry in .nexvora.json" % server)
+        return 2
+    try:
+        mcp_oauth_login(server, cfg, open_browser=open_browser,
+                        print_fn=print_fn)
+    except ToolError as e:
+        print_fn("error: %s" % e)
+        return 1
+    return 0
+
+
+
 class McpHttpServer:
     """One remote MCP server: JSON-RPC 2.0 over HTTP (issue #63).
 
@@ -4365,7 +4705,8 @@ class McpHttpServer:
     """
 
     def __init__(self, name, url, transport="streamable-http", headers=None,
-                 timeout=None, print_fn=None):
+                 timeout=None, print_fn=None, oauth=None,
+                 credentials_path=None):
         if not isinstance(url, str) or not re.match(r"^https?://", url):
             raise ToolError(
                 "MCP server '%s': url must be an http(s) URL, got %r"
@@ -4378,6 +4719,10 @@ class McpHttpServer:
         self.url = url
         self.transport = transport
         self.headers = dict(headers or {})
+        self.oauth = dict(oauth) if isinstance(oauth, dict) else None
+        self.credentials_path = credentials_path
+        self._oauth_record = (_get_mcp_oauth_token(name, credentials_path)
+                              if self.oauth else None)
         self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
         self.print_fn = print_fn or print
         self.tools = []
@@ -4395,43 +4740,79 @@ class McpHttpServer:
     def _http_headers(self, extra=None):
         headers = {"User-Agent": "nexvora/%s" % VERSION}
         headers.update(self.headers)
+        # OAuth (issue #64): the stored token rides as a Bearer
+        # header unless config set an explicit Authorization header.
+        if self.oauth and self._oauth_record:
+            if not any(k.lower() == "authorization" for k in headers):
+                headers["Authorization"] = "Bearer %s" % (
+                    self._oauth_record.get("access_token") or "")
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
         if extra:
             headers.update(extra)
         return headers
 
+    def _login_again_error(self, url, detail=""):
+        return ToolError(
+            "MCP '%s' HTTP 401 from %s%s — the stored OAuth token was "
+            "rejected and could not be refreshed; run "
+            "`nexvora mcp login %s` again"
+            % (self.name, url,
+               (": %s" % detail) if detail.strip() else "", self.name))
+
+    def _try_oauth_refresh(self):
+        """One refresh attempt after a 401. True when a fresh token
+        is stored and loaded; False (never raises) otherwise."""
+        if not self.oauth:
+            return False
+        try:
+            self._oauth_record = _refresh_mcp_oauth_token(
+                self.name, self.oauth, self._oauth_record,
+                path=self.credentials_path, timeout=self.timeout)
+        except Exception:
+            return False
+        return True
+
     def _post(self, url, payload, accept="application/json, text/event-stream"):
         """POST a JSON-RPC message; return (status, content_type, body, headers).
 
         HTTP errors raise ToolError naming the server, the URL and the
         status with a snippet of the body; transport errors name the
-        URL and the reason.
+        URL and the reason. With OAuth configured, a 401 triggers
+        exactly one token refresh and one retry; a second 401 (or a
+        failed refresh) raises the clear "run login again" error.
         """
         data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=data, method="POST",
-            headers=self._http_headers({
-                "Content-Type": "application/json", "Accept": accept}))
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = resp.read()
-                if resp.headers.get("Mcp-Session-Id"):
-                    self._session_id = resp.headers["Mcp-Session-Id"]
-                return (resp.status, resp.headers.get_content_type(),
-                        body, resp.headers)
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")[:300]
-            raise ToolError(
-                "MCP '%s' HTTP %d from %s%s"
-                % (self.name, e.code, url,
-                   (": %s" % detail) if detail.strip() else ""))
-        except urllib.error.URLError as e:
-            raise ToolError("MCP '%s': cannot reach %s: %s"
-                            % (self.name, url, e.reason))
-        except (TimeoutError, socket.timeout) as e:
-            raise ToolError("MCP '%s': timed out reaching %s: %s"
-                            % (self.name, url, e))
+        refreshed = False
+        while True:
+            req = urllib.request.Request(
+                url, data=data, method="POST",
+                headers=self._http_headers({
+                    "Content-Type": "application/json", "Accept": accept}))
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = resp.read()
+                    if resp.headers.get("Mcp-Session-Id"):
+                        self._session_id = resp.headers["Mcp-Session-Id"]
+                    return (resp.status, resp.headers.get_content_type(),
+                            body, resp.headers)
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", errors="replace")[:300]
+                if e.code == 401 and self.oauth:
+                    if not refreshed and self._try_oauth_refresh():
+                        refreshed = True
+                        continue
+                    raise self._login_again_error(url, detail)
+                raise ToolError(
+                    "MCP '%s' HTTP %d from %s%s"
+                    % (self.name, e.code, url,
+                       (": %s" % detail) if detail.strip() else ""))
+            except urllib.error.URLError as e:
+                raise ToolError("MCP '%s': cannot reach %s: %s"
+                                % (self.name, url, e.reason))
+            except (TimeoutError, socket.timeout) as e:
+                raise ToolError("MCP '%s': timed out reaching %s: %s"
+                                % (self.name, url, e))
 
     @staticmethod
     def _parse_sse(body):
@@ -4518,20 +4899,29 @@ class McpHttpServer:
         """
         if self._stream_thread is not None:
             return
-        req = urllib.request.Request(
-            self.url, method="GET",
-            headers=self._http_headers({"Accept": "text/event-stream"}))
-        try:
-            self._stream = urllib.request.urlopen(req, timeout=self.timeout)
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")[:300]
-            raise ToolError(
-                "MCP '%s' HTTP %d from %s%s"
-                % (self.name, e.code, self.url,
-                   (": %s" % detail) if detail.strip() else ""))
-        except urllib.error.URLError as e:
-            raise ToolError("MCP '%s': cannot reach %s: %s"
-                            % (self.name, self.url, e.reason))
+        refreshed = False
+        while True:
+            req = urllib.request.Request(
+                self.url, method="GET",
+                headers=self._http_headers({"Accept": "text/event-stream"}))
+            try:
+                self._stream = urllib.request.urlopen(
+                    req, timeout=self.timeout)
+                break
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", errors="replace")[:300]
+                if e.code == 401 and self.oauth:
+                    if not refreshed and self._try_oauth_refresh():
+                        refreshed = True
+                        continue
+                    raise self._login_again_error(self.url, detail)
+                raise ToolError(
+                    "MCP '%s' HTTP %d from %s%s"
+                    % (self.name, e.code, self.url,
+                       (": %s" % detail) if detail.strip() else ""))
+            except urllib.error.URLError as e:
+                raise ToolError("MCP '%s': cannot reach %s: %s"
+                                % (self.name, self.url, e.reason))
         if self._stream.status != 200:
             raise ToolError("MCP '%s' HTTP %d from %s opening the SSE stream"
                             % (self.name, self._stream.status, self.url))
@@ -4705,7 +5095,8 @@ def connect_mcp_servers(config, print_fn=print, no_network=False,
                     name, cfg["url"],
                     transport=cfg.get("transport") or "streamable-http",
                     headers=cfg.get("headers"),
-                    timeout=cfg.get("timeout"), print_fn=print_fn)
+                    timeout=cfg.get("timeout"), print_fn=print_fn,
+                    oauth=cfg.get("oauth"))
             elif cfg.get("command"):
                 server = McpServer(name, cfg["command"], cfg.get("env"),
                                    timeout=cfg.get("timeout"),
@@ -7355,7 +7746,7 @@ def validate_config_data(data, path=".nexvora.json"):
                     continue
                 unknown_server = sorted(set(server) - {
                     "command", "env", "timeout", "url", "transport",
-                    "headers"})
+                    "headers", "oauth"})
                 if unknown_server:
                     warnings.append("%s: %s: unknown key(s): %s"
                                     % (path, prefix, ", ".join(unknown_server)))
@@ -7385,8 +7776,64 @@ def validate_config_data(data, path=".nexvora.json"):
                         error(prefix + ".headers",
                               "an object mapping names to string values",
                               headers)
+                    if "oauth" in server:
+                        oauth = server["oauth"]
+                        if not isinstance(oauth, dict):
+                            error(prefix + ".oauth",
+                                  "an object with client_id, "
+                                  "authorization_url and token_url", oauth)
+                        else:
+                            unknown_oauth = sorted(set(oauth) - {
+                                "client_id", "authorization_url",
+                                "token_url", "scope", "client_secret_env",
+                                "redirect_port"})
+                            if unknown_oauth:
+                                warnings.append(
+                                    "%s: %s.oauth: unknown key(s): %s"
+                                    % (path, prefix,
+                                       ", ".join(unknown_oauth)))
+                            for key in ("client_id", "authorization_url",
+                                        "token_url"):
+                                value = oauth.get(key)
+                                if not isinstance(value, str) or not value.strip():
+                                    error(prefix + ".oauth." + key,
+                                          "a non-empty string", value)
+                            for key in ("authorization_url", "token_url"):
+                                value = oauth.get(key)
+                                if isinstance(value, str) and value.strip() \
+                                        and not re.match(r"^https?://", value):
+                                    error(prefix + ".oauth." + key,
+                                          "an http(s) URL", value)
+                            if "scope" in oauth and not isinstance(
+                                    oauth["scope"], str):
+                                error(prefix + ".oauth.scope", "a string",
+                                      oauth["scope"])
+                            if "client_secret_env" in oauth and not (
+                                    isinstance(oauth["client_secret_env"], str)
+                                    and _ENV_NAME_RE.match(
+                                        oauth["client_secret_env"])):
+                                error(prefix + ".oauth.client_secret_env",
+                                      "an environment variable name",
+                                      oauth["client_secret_env"])
+                            if "redirect_port" in oauth:
+                                port = oauth["redirect_port"]
+                                if isinstance(port, bool) or not isinstance(
+                                        port, int) or not 0 <= port <= 65535:
+                                    error(prefix + ".oauth.redirect_port",
+                                          "an integer port 0-65535", port)
+                            if isinstance(headers, dict) and any(
+                                    k.lower() == "authorization"
+                                    for k in headers):
+                                error(prefix,
+                                      "oauth and an Authorization header "
+                                      "are mutually exclusive — use one",
+                                      server)
                 else:
                     error(prefix, "an object with command or url", server)
+                if command and "oauth" in server:
+                    error(prefix + ".oauth",
+                          "oauth only applies to remote (url) servers",
+                          server["oauth"])
                 env = server.get("env", {})
                 if not isinstance(env, dict) or any(
                         not isinstance(k, str) or not isinstance(v, str)
@@ -8215,6 +8662,26 @@ def _build_doctor_parser():
     return doctor_ap
 
 
+def _build_mcp_parser():
+    mcp_ap = argparse.ArgumentParser(
+        prog="nexvora mcp",
+        description="Log in to (or out of) a remote MCP server that "
+                    "uses OAuth. Login runs the authorisation-code "
+                    "flow in your browser and stores the token in "
+                    "~/.nexvora/credentials.json (never in project "
+                    "config); logout removes the stored token.")
+    mcp_ap.add_argument("action", choices=("login", "logout"),
+                        help="login or logout")
+    mcp_ap.add_argument("server",
+                        help="MCP server name from .nexvora.json")
+    mcp_ap.add_argument("--cwd", default=".",
+                        help="project root (default: current directory)")
+    mcp_ap.add_argument("--no-browser", action="store_true",
+                        help="print the authorisation URL instead of "
+                             "opening a browser (login only)")
+    return mcp_ap
+
+
 def _build_completions_parser():
     completions_ap = argparse.ArgumentParser(
         prog="nexvora completions",
@@ -8351,7 +8818,7 @@ _nexvora_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor sessions" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config doctor mcp sessions" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -8422,7 +8889,8 @@ _nexvora() {
             'sessions:saved session commands' \\
             'config:configuration commands' \\
             'doctor:run the setup checkup' \\
-            'completions:print shell completion scripts'
+            'completions:print shell completion scripts' \\
+            'mcp:log in to a remote MCP server (OAuth)'
         return
     fi
     case "$words[2]" in
@@ -8489,7 +8957,7 @@ def _fish_completions_script():
     for cmd in ("nexvora", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor sessions' -a 'completions config doctor sessions'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp sessions' -a 'completions config doctor mcp sessions'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
@@ -8538,6 +9006,11 @@ def main(argv=None):
     if args[:2] == ["config", "validate"]:
         validate_ns = _build_validate_parser().parse_args(args[2:])
         return validate_config(validate_ns.cwd)
+    if args[:1] == ["mcp"]:
+        mcp_ns = _build_mcp_parser().parse_args(args[1:])
+        return run_mcp_auth_command(
+            mcp_ns.action, mcp_ns.server, cwd=mcp_ns.cwd,
+            open_browser=(lambda url: None) if mcp_ns.no_browser else None)
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)
