@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `apply_patch` tool (fixes #16). One structured patch document adds, updates (with hunks) and deletes several files atomically: the whole patch is validated first, so a malformed patch or context mismatch returns a precise file/hunk error and writes nothing. Every touched file is checkpointed for `/undo`, and updating or deleting keeps the prior-read rule. 6 new selftests.
+
 - Mid-stream provider errors are surfaced instead of swallowed (fixes #171). A provider error event arriving mid-stream now raises `ToolError` instead of returning the partial text as if the turn had completed; covered for Anthropic, OpenAI and Gemini. 3 new selftests (284 total).
 
 - `grep` rejects nested-quantifier patterns that hang the search (fixes #169). A hand-rolled scanner catches a quantifier applied to a group that itself contains a quantifier and fails fast with a clear message, while exact-count quantifiers like `(a{2})+` and everyday patterns pass through. 2 new selftests (281 total).
