@@ -34,7 +34,7 @@ Usage:
   nexvora --automate "check PRs every 15m"   # design + save an automation
   nexvora --run-automations                  # run due automations (for cron)
   nexvora --json "add a login form"          # one-shot; prints one JSON object
-                                             # {"outcome", "exit_code", "text"} (see docs/cli-reference.md)
+                                             # {"outcome", "exit_code", "text", "run_report"} (see docs/cli-reference.md)
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -791,6 +791,10 @@ class Context:
         # Name of the session this context belongs to, when known;
         # recorded as the origin of auto-memory facts (issue #50).
         self.session_name = None
+        # Issue #80: session name this turn's run report is written
+        # under, or None when this context writes no report (sub-agents
+        # and automation runs). Set by main() around live turns only.
+        self.run_report_name = None
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
         # Named sub-agent definition this context runs as (issue #58), or
@@ -6103,6 +6107,10 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 ", ".join(tc["name"] for tc in malformed)))
             ctx.print_fn("  (requery %d/%d: malformed tool call)"
                          % (ctx.last_turn_requeries, MAX_REQUERIES))
+        # Issue #80: keep the provisional run report current as the
+        # turn progresses (a kill the process cannot observe still
+        # leaves the last known state behind).
+        _refresh_run_report(ctx, user_text)
     else:
         ctx.last_turn_outcome = TURN_STEP_CAP
         ctx.print_fn("(stopped after %d steps)" % max_steps)
@@ -6436,6 +6444,259 @@ def _current_session_unsaved(ctx, messages):
     if data is None:
         return True
     return data.get("messages") != _redact_value(messages)
+
+
+# --------------------------------------------------------------------------
+# Run reports: partial-work preservation (issue #80)
+# --------------------------------------------------------------------------
+# If a run dies fatally (provider outage, crash, step cap mid-edit),
+# the file changes exist but the narrative — what was attempted, what
+# remains — is lost, so the next session starts blind. A run report
+# records the task, the stop reason, the files changed with a diff
+# summary, and the last known todo state; it is saved next to the
+# session and surfaced when that session is resumed. Normal
+# completions write no failure report (and clear a stale one).
+#
+# The report is written twice per turn: a provisional one
+# (stop_reason "in_progress") before the turn runs, refreshed after
+# every tool step, so even a SIGKILL mid-turn — which no handler can
+# observe — leaves a report behind with the last known state;
+# finalise_run_report replaces it with the real outcome when the turn
+# ends, or clears it on a normal completion. Only live one-shot/REPL
+# turns opt in, via ctx.run_report_name (sub-agents and automation
+# runs never set it, so they write no report).
+
+RUN_REPORT_VERSION = 1
+RUN_REPORT_DIFF_MAX_LINES = 60   # unified-diff lines kept per file
+RUN_REPORT_DIFF_MAX_FILES = 20   # files listed; more are counted, not shown
+RUN_REPORT_DIFF_MAX_BYTES = 1_048_576  # files larger than this get no diff
+RUN_REPORT_TASK_MAX_CHARS = 500
+RUN_REPORT_IN_PROGRESS = "in_progress"
+
+
+def _safe_session_name(name):
+    """Session-file stem for a session name (same rule as save_session)."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
+
+
+def run_report_path(name):
+    """`<session>.run-report.json` next to the session file."""
+    return _session_dir() / (_safe_session_name(name) + ".run-report.json")
+
+
+def _run_report_diff(old_bytes, new_bytes, display):
+    """(change, lines_added, lines_removed, diff_text) for one file.
+
+    ``old_bytes`` is None for a file created this session;
+    ``new_bytes`` is None for one deleted since. Binary files and
+    files over the size cap report no diff text.
+    """
+    if old_bytes is None and new_bytes is not None:
+        change = "created"
+        old_lines, new_lines = [], new_bytes
+    elif new_bytes is None:
+        change = "deleted"
+        old_lines, new_lines = old_bytes, []
+    else:
+        change = "modified"
+        old_lines, new_lines = old_bytes, new_bytes
+    if (old_bytes is not None and b"\x00" in old_bytes) or (
+            new_bytes is not None and b"\x00" in new_bytes):
+        return change, None, None, "(binary file — diff not shown)"
+    old_text = (old_lines or b"").decode("utf-8", errors="replace")
+    new_text = (new_lines or b"").decode("utf-8", errors="replace")
+    diff_lines = list(difflib.unified_diff(
+        old_text.splitlines(), new_text.splitlines(),
+        fromfile="a/" + display, tofile="b/" + display, lineterm=""))
+    added = sum(1 for line in diff_lines
+                if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff_lines
+                  if line.startswith("-") and not line.startswith("---"))
+    total = len(diff_lines)
+    if total > RUN_REPORT_DIFF_MAX_LINES:
+        diff_lines = diff_lines[:RUN_REPORT_DIFF_MAX_LINES]
+        diff_lines.append("... diff truncated (%d lines total; showing %d)"
+                          % (total, RUN_REPORT_DIFF_MAX_LINES))
+    return change, added, removed, "\n".join(diff_lines)
+
+
+def _run_report_file_entries(ctx):
+    """Files changed this session, earliest pre-edit state vs now.
+
+    The file-checkpoint stack records each touched file's content
+    before its first edit in the session, so the earliest checkpoint
+    per path is the diff base and the current disk content is the
+    other side: the entry is the session's net change to that file.
+    Files changed outside the file tools (e.g. by a shell command)
+    are not checkpointed and do not appear — the report says so.
+    """
+    base = {}
+    order = []
+    for _seq, path, old in ctx.checkpoints or []:
+        if path not in base:
+            base[path] = old
+            order.append(path)
+    entries = []
+    for path in order[:RUN_REPORT_DIFF_MAX_FILES]:
+        old = base[path]
+        display = path
+        try:
+            rel = os.path.relpath(path, str(ctx.root))
+            if not rel.startswith(".."):
+                display = rel
+        except ValueError:
+            pass
+        if isinstance(old, tuple) and len(old) == 2 and old[0] == "__moved_from__":
+            entries.append({"path": display, "change": "moved",
+                            "moved_from": old[1],
+                            "lines_added": None, "lines_removed": None,
+                            "diff": ""})
+            continue
+        p = Path(path)
+        try:
+            now = p.read_bytes() if p.is_file() else None
+            if now is not None and p.stat().st_size > RUN_REPORT_DIFF_MAX_BYTES:
+                entries.append({"path": display, "change": "modified",
+                                "lines_added": None, "lines_removed": None,
+                                "diff": "(file too large — diff not shown)"})
+                continue
+        except OSError:
+            now = None
+        old_bytes = None if old is None else (
+            old if isinstance(old, bytes) else str(old).encode("utf-8"))
+        change, added, removed, diff = _run_report_diff(
+            old_bytes, now, display)
+        entries.append({"path": display, "change": change,
+                        "lines_added": added, "lines_removed": removed,
+                        "diff": diff})
+    if len(order) > RUN_REPORT_DIFF_MAX_FILES:
+        entries.append({"path": "(%d more files changed — not listed)"
+                        % (len(order) - RUN_REPORT_DIFF_MAX_FILES),
+                        "change": "truncated", "lines_added": None,
+                        "lines_removed": None, "diff": ""})
+    return entries
+
+
+def build_run_report(ctx, task, stop_reason, detail=""):
+    """The run-report payload for the current turn's state.
+
+    ``task`` is the user prompt that started the turn; ``stop_reason``
+    is a TURN_* outcome (or "in_progress" for the provisional report
+    written before a turn runs). Files changed outside the file tools
+    are not tracked; the report's file list is the session's net
+    change via its file checkpoints.
+    """
+    todos = []
+    for item in getattr(ctx, "todos", None) or []:
+        if isinstance(item, dict) and "text" in item:
+            todos.append({"text": str(item["text"]),
+                          "status": item.get("status", "pending")})
+    return {"version": RUN_REPORT_VERSION,
+            "session": getattr(ctx, "session_name", None) or "last",
+            "task": _redact_secrets(
+                " ".join(str(task or "").split())[:RUN_REPORT_TASK_MAX_CHARS]),
+            "stop_reason": stop_reason,
+            "detail": _redact_secrets(str(detail or ""))[:500],
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+            "files_changed": _run_report_file_entries(ctx),
+            "todos": todos,
+            "usage": {"input": int(getattr(ctx, "usage_input", 0) or 0),
+                      "output": int(getattr(ctx, "usage_output", 0) or 0)}}
+
+
+def save_run_report(name, report):
+    """Write a run report next to its session. Best-effort: a report
+    must never crash the run it describes. Returns the path, or None
+    when the write failed."""
+    try:
+        path = run_report_path(name)
+        path.write_text(json.dumps(_redact_value(report), indent=1),
+                        encoding="utf-8")
+        return path
+    except OSError:
+        return None
+
+
+def load_run_report(name):
+    """A saved run report for a session, or None (missing/corrupt)."""
+    path = run_report_path(name)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def clear_run_report(name):
+    """Drop a session's run report (a normal completion leaves none)."""
+    try:
+        run_report_path(name).unlink()
+    except OSError:
+        pass
+
+
+def format_run_report_notice(name, report):
+    """The 'last run ended abnormally' notice shown on resume."""
+    reason = report.get("stop_reason") or "unknown"
+    if reason == RUN_REPORT_IN_PROGRESS:
+        reason = ("in_progress — the run never finished "
+                  "(process may have been killed)")
+    lines = ["Last run ended abnormally (%s) — run report available: %s"
+             % (reason, run_report_path(name))]
+    task = report.get("task")
+    if task:
+        lines.append("Task: %s" % task)
+    files = [f for f in report.get("files_changed") or []
+             if isinstance(f, dict)]
+    if files:
+        lines.append("Files changed: %s" % ", ".join(
+            "%s (%s)" % (f.get("path"), f.get("change")) for f in files))
+    pending = [t for t in report.get("todos") or []
+               if isinstance(t, dict) and t.get("status") != "done"]
+    if pending:
+        lines.append("Still to do: %s" % "; ".join(
+            "%s [%s]" % (t.get("text"), t.get("status")) for t in pending))
+    return "\n".join(lines)
+
+
+def surface_run_report(name, json_mode=False):
+    """Print a session's run report notice on resume, if one exists."""
+    report = load_run_report(name)
+    if report is None:
+        return
+    print(format_run_report_notice(name, report),
+          file=sys.stderr if json_mode else sys.stdout)
+
+
+def _refresh_run_report(ctx, task):
+    """Re-write the provisional report with the latest state (after
+    a tool step), when this context is a live reported turn."""
+    name = getattr(ctx, "run_report_name", None)
+    if not name:
+        return
+    save_run_report(name, build_run_report(ctx, task, RUN_REPORT_IN_PROGRESS,
+                                           "run in progress; replaced "
+                                           "when the turn ends"))
+
+
+def begin_run_report(ctx, name, task):
+    """Provisional report before a turn runs (see module note above)."""
+    return save_run_report(
+        name, build_run_report(ctx, task, RUN_REPORT_IN_PROGRESS,
+                               "run started; replaced when the turn ends"))
+
+
+def finalise_run_report(ctx, name, task, outcome, detail=""):
+    """After a turn ends: a normal completion clears any stale failure
+    report; any other outcome writes the report for this turn.
+    Returns the report path, or None."""
+    if outcome == TURN_COMPLETED:
+        clear_run_report(name)
+        return None
+    return save_run_report(name, build_run_report(ctx, task, outcome,
+                                                  detail))
 
 
 # --------------------------------------------------------------------------
@@ -7984,6 +8245,9 @@ def handle_repl_command(line, session, input_fn=None):
             # unsaved-change checks compare against its saved copy.
             ctx.session_name = name
             print("Resumed (%d messages)." % len(session.messages))
+            # Issue #80: surface a run report from a run that died
+            # mid-task, so the next session does not start blind.
+            surface_run_report(name)
         return True
     if line == "/export" or line.startswith("/export "):
         name = line[len("/export"):].strip()
@@ -8657,6 +8921,9 @@ def main(argv=None):
         messages = data.get("messages") or []
         restore_session_checkpoints(ctx, data)
         print("Resumed session %r (%d messages)." % (ns.resume or "last", len(messages)))
+        # Issue #80: a previous run may have died mid-task — say so
+        # before the new turn starts, with the report to pick up from.
+        surface_run_report(ns.resume or "last", json_mode=json_mode)
     if ns.continue_session:
         found = latest_session_for_root(ctx.root)
         if found is None:
@@ -8665,6 +8932,7 @@ def main(argv=None):
             name, messages = found
             restore_session_checkpoints(ctx, load_session_data(name))
             print("Resumed session %r (%d messages)." % (name, len(messages)))
+            surface_run_report(name, json_mode=json_mode)
     if ns.prompt:
         # One-shot mode: the exit code is part of the CLI contract.
         # 0 = completed, 1 = provider error, 3 = step/budget cap,
@@ -8672,8 +8940,15 @@ def main(argv=None):
         outcome = TURN_COMPLETED
         exit_code = EXIT_OK
         final_text = ""
+        task_text = " ".join(ns.prompt)
+        report_path = None
+        # Issue #80: a provisional report goes down before the turn
+        # runs, so a kill mid-turn still leaves one behind; it is
+        # replaced (or cleared) once the turn ends.
+        ctx.run_report_name = "last"
+        begin_run_report(ctx, "last", task_text)
         try:
-            final_text = agent_turn(provider, ctx, messages, " ".join(ns.prompt),
+            final_text = agent_turn(provider, ctx, messages, task_text,
                                     max_steps=max_steps, system=system)
             outcome = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
             if outcome == TURN_STEP_CAP:
@@ -8686,22 +8961,56 @@ def main(argv=None):
                          file_checkpoints=ctx.checkpoints,
                          todos=ctx.todos,
                          **_session_save_kwargs(ctx, provider))
+            report_path = finalise_run_report(
+                ctx, "last", task_text, outcome,
+                "stopped after %d steps without finishing" % max_steps
+                if outcome == TURN_STEP_CAP else "")
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
             exit_code = EXIT_INTERRUPTED
             finish_background_tasks(ctx, messages)
+            # The transcript so far is part of the run's work: save it
+            # with the session instead of dropping it (issue #80).
+            save_session("last", messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, provider))
+            report_path = finalise_run_report(
+                ctx, "last", task_text, outcome, "interrupted (Ctrl-C)")
             print("\n(interrupted)", file=sys.stderr)
         except ToolError as e:
             outcome = TURN_PROVIDER_ERROR
             exit_code = EXIT_PROVIDER_ERROR
+            finish_background_tasks(ctx, messages)
+            save_session("last", messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, provider))
+            report_path = finalise_run_report(
+                ctx, "last", task_text, outcome, str(e))
             print("error: %s" % e, file=sys.stderr)
         except Exception as e:  # provider/network failure surfacing raw
             outcome = TURN_PROVIDER_ERROR
             exit_code = EXIT_PROVIDER_ERROR
+            finish_background_tasks(ctx, messages)
+            save_session("last", messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, provider))
+            report_path = finalise_run_report(
+                ctx, "last", task_text, outcome,
+                "crash: %s: %s" % (type(e).__name__, e))
             print("error: %s" % e, file=sys.stderr)
+        finally:
+            ctx.run_report_name = None
         if json_mode:
             print(json.dumps({"outcome": outcome, "exit_code": exit_code,
                               "text": final_text,
+                              "run_report": (str(report_path)
+                                             if report_path else None),
                               "requeries": getattr(ctx, "last_turn_requeries", 0)}))
         elif exit_code == EXIT_STEP_CAP:
             print("error: stopped after %d steps without finishing"
@@ -8737,6 +9046,10 @@ def main(argv=None):
             print(mention_error)
             continue
         ctx.agent = forced_agent
+        # Issue #80: provisional report before the turn, finalised
+        # after it — a kill mid-turn still leaves a report behind.
+        ctx.run_report_name = "last"
+        begin_run_report(ctx, "last", line)
         try:
             agent_turn(session.provider, ctx, session.messages, line,
                        max_steps=session.max_steps, system=session.system)
@@ -8745,11 +9058,31 @@ def main(argv=None):
                          file_checkpoints=ctx.checkpoints,
                          todos=ctx.todos,
                          **_session_save_kwargs(ctx, session.provider))
+            finalise_run_report(ctx, "last", line,
+                                getattr(ctx, "last_turn_outcome",
+                                        TURN_COMPLETED))
         except ToolError as e:
             print("error: %s" % e)
+            finish_background_tasks(ctx, session.messages)
+            save_session("last", session.messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, session.provider))
+            finalise_run_report(ctx, "last", line, TURN_PROVIDER_ERROR,
+                                str(e))
         except KeyboardInterrupt:
             print("\n(interrupted)")
+            finish_background_tasks(ctx, session.messages)
+            save_session("last", session.messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, session.provider))
+            finalise_run_report(ctx, "last", line, TURN_INTERRUPTED,
+                                "interrupted (Ctrl-C)")
         finally:
+            ctx.run_report_name = None
             ctx.agent = None
 
 

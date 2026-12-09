@@ -270,7 +270,19 @@ nothing — an automation is never fabricated.
 Sessions auto-save (`last`) and can be named; `nexvora sessions search <query>` (or `/sessions search <query>` in
 the REPL) searches message text across saved sessions and prints
 matching names with context snippets and the `--resume` command that
-reopens each one; writes/edits snapshot to
+reopens each one; if a run ends abnormally — step cap, provider
+outage, crash, malformed-call stop, or Ctrl-C — Hukix also writes a
+run report (`~/.nexvora/sessions/<name>.run-report.json`) with the
+task, the stop reason, the files changed in the session with a diff
+summary, and the last known todo state, and the next `--resume` /
+`--continue` (or `/resume`) says so ("last run ended abnormally —
+run report available") with the task, files, and what is still to
+do. A provisional report is written before the turn runs and
+refreshed after every tool step, so even a SIGKILL mid-turn leaves
+one behind; normal completions write no failure report (and clear a
+stale one). Files changed outside the file tools (e.g. by a shell
+command) are not tracked, so they do not appear in the report.
+Writes/edits also snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
 model, shell allowlist prefixes, the shell environment allowlist,
 `no_network`, after-write hooks and lifecycle hooks
@@ -312,7 +324,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 479 tests, no network or API key —
+python3 -m unittest tests.selftest   # 493 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
