@@ -88,6 +88,7 @@ session itself.
 | `/undo` | Revert the last file change. |
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
 | `/compact [focus]` | Summarise old context into a short summary. |
+| `/cost` | Show session token usage and estimated cost so far. |
 | `/skills` | List project skills. |
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.nexvora/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.nexvora/memory.md`) and their origin. |
@@ -119,6 +120,7 @@ file with `nexvora config validate`.
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
 | `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number) | `{}` | MCP servers to connect to at startup. |
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
+| `pricing` | object mapping `"provider/model"` or `"provider"` to `{input, output, cached_input}` USD rates per 1M tokens | built-in price table | Override the per-model prices used for cost estimates (see Cost estimates below). Rates are non-negative numbers; `cached_input` is optional and defaults to the `input` rate. |
 
 ## Environment variables
 
@@ -174,8 +176,43 @@ same way the terminal display strips them.
 
 Sessions saved before provider/model/usage were recorded export with
 `unknown` / `not recorded` header fields. Token totals are reported
-as recorded; no dollar cost is shown, because the repo has no price
-table to compute one from.
+as recorded, with the estimated cost next to them (see Cost estimates
+below); a provider/model with no known price exports `not recorded`
+for the cost instead of an invented figure.
+
+## Cost estimates
+
+Every turn prints its token usage with the estimated cost next to
+it, for example `[tokens: 1234 in (89 cached) / 567 out · est. cost
+$0.0123]`; `/cost` shows the running session totals in the same
+form, and the session summary printed on exit does too. The dollar
+figure is always labelled an estimate: it comes from a small
+built-in price table of per-provider/model list prices (USD per 1M
+tokens — see `nexvora.py`, `DEFAULT_PRICES`), and providers change
+prices, so treat it as a budgeting aid, not a bill. Cached input
+tokens are billed at the cheaper cached rate, not the full input
+rate. Costs accumulate across compaction (the summariser call is
+counted) and sub-agent runs (a child's spend rolls into the parent
+session total), and are saved with the session, so `/export` and
+`nexvora sessions export` show the recorded estimate in the
+transcript header. Local providers (`ollama`, `lmstudio`,
+`llamacpp`, `vllm`) are priced at $0. A provider/model with no
+known price reports `est. cost unknown (some usage unpriced)`
+instead of an invented figure, and a session mixing priced and
+unpriced usage shows the priced part with a `+` and the same note.
+
+Override prices in `.nexvora.json` with the `pricing` key — one
+entry per model (`"provider/model"`) or per provider (every model
+of that provider):
+
+```json
+{
+  "pricing": {
+    "anthropic/claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+    "openai": {"input": 2.0, "output": 8.0, "cached_input": 0.50}
+  }
+}
+```
 
 ## Session search
 
