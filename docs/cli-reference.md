@@ -48,6 +48,7 @@ interactive session.
 | `--rewind` | optional checkpoint `ID` | — | List conversation checkpoints in the saved session (`--resume NAME` picks another, default `last`); with an `ID`, restore messages and files to that checkpoint, save the result as a new fork session, and exit. |
 | `--max-steps` | integer | `40` | Max model/tool steps per turn. Overrides the `max_steps` config key. |
 | `--max-budget-usd` | number (USD) | none | Hard spending cap for the session: the run stops cleanly with outcome `budget_cap` (exit 3) when estimated spend reaches it. Overrides the `max_budget_usd` config key. |
+| `--text-tool-calls` | — | off | The model has no native function calling: tools are presented in the system prompt as a documented text protocol (one fenced `tool_call` JSON block per call) and calls are parsed back from its replies; history and results are rendered in the same text form. Same effect as `text_tool_calls: true` in `.nexvora.json` or `NEXVORA_TEXT_TOOL_CALLS=1`. Native-tool models are unaffected. |
 | `--shell-timeout` | integer (seconds) | `300` | Shell command timeout in seconds. Overrides the `shell_timeout` config key. |
 | `--scanner` | path | auto-detected | Path to `loophalt.py` for the built-in security scan. Overrides `LOOPHALT_SCANNER`. |
 | `--system-prompt` | `TEXT` | built-in prompt | Replace the built-in system prompt with `TEXT` (project memory, skills and any appended prompt still follow it). Mutually exclusive with `--system-prompt-file`. |
@@ -111,6 +112,7 @@ file with `nexvora config validate`.
 | `provider` | string, one of the `--provider` choices | auto-detected from the API keys present | Model provider for the project. The `--provider` flag overrides it. |
 | `model` | non-empty string | provider default | Model name for the project. The `--model` flag overrides it. |
 | `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
+| `text_tool_calls` | boolean | `false` | Mark the model as having no native function calling; use the text tool-calling protocol (see `--text-tool-calls`). |
 | `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage. The `--max-budget-usd` flag overrides it. |
 | `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
 | `max_tool_output_chars` | positive integer | `8000` | Max characters of a tool result kept in the transcript; longer output is spilled to a file and only its head and tail reach the model. |
@@ -134,6 +136,7 @@ also listed per provider in docs/providers.md.
 | `LOOPHALT_AGENT_PROVIDER` | — | Fallback provider name, used when `NEXVORA_PROVIDER` is unset. |
 | `NEXVORA_MODEL` | provider default | Model name override when neither `--model` nor the `model` config key is set. |
 | `LOOPHALT_AGENT_MODEL` | — | Fallback model name, used when `NEXVORA_MODEL` is unset. |
+| `NEXVORA_TEXT_TOOL_CALLS` | unset | Set to `1` to use the text tool-calling protocol for models without native function calling (see `--text-tool-calls`). |
 | `NEXVORA_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
 | `NEXVORA_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Text-protocol tool calling for models without native function
+  calling (fixes #31). Providers carry a `supports_native_tool_calls`
+  capability flag; `--text-tool-calls`, `text_tool_calls: true` in
+  `.nexvora.json`, or `NEXVORA_TEXT_TOOL_CALLS=1` clears it. A
+  text-protocol model gets no `tools` payload: the system prompt
+  carries the tool catalogue and one documented format (a fenced
+  `tool_call` JSON block per call), history renders past calls as
+  blocks and results as `[tool result: <name>]` text, and replies
+  are parsed back into the internal tool-call format on all three
+  providers (streaming buffers the protocol blocks instead of
+  showing them). An unparseable block becomes a malformed call, so
+  the loop's existing capped re-ask handles it and nothing
+  unparseable executes. Native-tool models are completely
+  unaffected. 10 new selftests, including a full scripted turn
+  against a fake text-protocol model (501 total).
+
 - Sub-agent definition files (fixes #58). Agent definitions load from `.hukix/agents/*.md` in the project and `~/.hukix/agents/*.md` for the user (legacy `.nexvora/agents/` still works), with frontmatter for name, description and tool restrictions (`tools` / `allowed_tools`, `disallowed_tools`). The main agent sees the catalogue in its system prompt and spawns a named agent with `spawn_agent` (`agent` argument); the REPL can force one turn with `@name`, and `/agents` lists the loaded definitions. A definition's tool restrictions are enforced in the dispatcher (`run_tool` refuses disallowed calls), not just requested in prose. A read-only `reviewer` example ships in `.hukix/agents/`, and `docs/agents.md` documents the format, precedence and limits. 14 new selftests (479 total).
 - `--max-budget-usd` hard spending cap for unattended runs (fixes #41). A `--max-budget-usd` flag (and matching `max_budget_usd` config key) stops the run cleanly when estimated session spend reaches the cap, using per-model USD estimates priced from the session's token usage (published list prices for the provider defaults; local runtimes cost $0; unlisted models use the highest listed rates so the cap errs on the safe side). Hitting the cap is a distinct `budget_cap` stop reason, reported in text and `--json` output with exit code 3, and partial work is preserved like other stops; the per-turn display warns at 80% of the cap, sub-agents share the remaining budget, and the estimated spend is saved with the session so a resumed run keeps counting against the same cap. 9 new selftests (488 total).
 

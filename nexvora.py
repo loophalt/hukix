@@ -5292,8 +5292,165 @@ def parse_tool_names(text, flag):
     return names
 
 
+# --------------------------------------------------------------------------
+# Text-protocol tool calling (issue #31).
+#
+# Some models — many local and smaller ones — cannot emit native
+# tool calls, so a provider whose `supports_native_tool_calls`
+# capability flag is False gets no `tools` payload at all. Instead
+# the system prompt carries the tool catalogue and one documented
+# text format, a fenced block per call:
+#
+#     ```tool_call
+#     {"name": "read_file", "args": {"path": "README.md"}}
+#     ```
+#
+# Responses are parsed back into the internal tool-call format;
+# history is rendered the same way (past calls as blocks, results
+# as "[tool result: <name>]" user text) so the model sees one
+# consistent protocol. A block that cannot be parsed becomes a
+# call with args_error, which the agent loop already handles with
+# its capped re-ask (MAX_REQUERIES) instead of executing anything.
+# Native-tool models are completely unaffected: the flag defaults
+# to True and every payload below is byte-identical for them.
+# --------------------------------------------------------------------------
+
+_TEXT_TOOL_CALL_RE = re.compile(r"```tool_call[ \t]*\n(.*?)```", re.DOTALL)
+
+
+def _native_tool_calls(provider):
+    return getattr(provider, "supports_native_tool_calls", True)
+
+
+def _text_tool_catalogue():
+    """One line per exposed tool: name, parameters, description."""
+    lines = []
+    for t in all_tool_specs():
+        props, required = _spec_schema(t)
+        params = []
+        for name, schema in props.items():
+            kind = (schema or {}).get("type", "value")
+            params.append("%s: %s%s" % (
+                name, kind, " (required)" if name in required else ""))
+        desc = " ".join((t.get("description") or "").split())[:300]
+        lines.append("- %s(%s) — %s" % (t["name"], ", ".join(params), desc))
+    return "\n".join(lines)
+
+
+def _text_protocol_system(system):
+    """System prompt plus the text tool-calling protocol."""
+    return (system + "\n\n"
+            "## Tool calling (text protocol)\n"
+            "This model has no native function calling, so tools are "
+            "called in plain text. To call a tool, emit a fenced block "
+            "exactly like this:\n\n"
+            "```tool_call\n"
+            "{\"name\": \"read_file\", \"args\": {\"path\": \"README.md\"}}\n"
+            "```\n\n"
+            "Rules: one JSON object per block, with \"name\" (a tool "
+            "name from the list below) and \"args\" (an object of its "
+            "parameters). Emit one block per call; several blocks in "
+            "one reply run in order. After the block(s), stop and wait "
+            "— results come back as user messages starting with "
+            "\"[tool result: <name>]\". Never invent a result. When "
+            "the task is done, reply in plain text with no tool_call "
+            "block.\n\nAvailable tools:\n" + _text_tool_catalogue())
+
+
+def _render_text_tool_call(tc):
+    return "```tool_call\n%s\n```" % json.dumps(
+        {"name": tc.get("name", ""), "args": tc.get("args") or {}})
+
+
+def _messages_as_text(messages):
+    """Internal history rendered for a text-protocol model: past
+    calls as tool_call blocks, results as labelled user text."""
+    out = []
+    for m in messages:
+        if m["role"] == "assistant":
+            content = m.get("content") or ""
+            for tc in m.get("tool_calls", []):
+                block = _render_text_tool_call(tc)
+                content = (content + "\n" + block) if content else block
+            out.append({"role": "assistant", "content": content})
+        elif m["role"] == "tool":
+            out.append({"role": "user",
+                        "content": "[tool result: %s]\n%s"
+                                   % (m.get("name", "tool"),
+                                      m.get("content") or "")})
+        else:
+            out.append({"role": m["role"],
+                        "content": m.get("content") or ""})
+    return out
+
+
+def _parse_text_tool_calls(text):
+    """Split a text-protocol reply into (clean_text, tool_calls).
+
+    Unparseable blocks become calls with args_error (never executed;
+    the loop re-asks, capped), keeping the tool name when one can
+    be recovered so the correction message can name it.
+    """
+    calls = []
+
+    def _take(match):
+        raw = match.group(1).strip()
+        call = {"id": "text-%d" % len(calls), "name": "unknown",
+                "args": {}}
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError as e:
+            name = re.search(r'"name"\s*:\s*"([^"]+)"', raw)
+            if name:
+                call["name"] = name.group(1)
+            call["args_error"] = "not valid JSON (%s)" % e.msg
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        if not isinstance(obj, dict) or not isinstance(
+                obj.get("name"), str) or not obj["name"]:
+            call["args_error"] = ("expected a JSON object with a "
+                                  "\"name\" string and an \"args\" object")
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        call["name"] = obj["name"]
+        args = obj.get("args", obj.get("arguments", {}))
+        if isinstance(args, str):
+            args, err = _decode_call_args(args)
+            if err:
+                call["args_error"] = err
+                call["args_raw"] = raw
+                calls.append(call)
+                return ""
+        if not isinstance(args, dict):
+            call["args_error"] = ("expected a JSON object, got %s"
+                                  % type(args).__name__)
+            call["args_raw"] = raw
+            calls.append(call)
+            return ""
+        call["args"] = args
+        calls.append(call)
+        return ""
+
+    clean = _TEXT_TOOL_CALL_RE.sub(_take, text or "")
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    return clean, calls
+
+
+def _finish_text_response(resp):
+    """Parse tool_call blocks out of a provider reply's text."""
+    clean, calls = _parse_text_tool_calls(resp.get("text") or "")
+    resp = dict(resp)
+    resp["text"] = clean
+    resp["tool_calls"] = list(resp.get("tool_calls") or []) + calls
+    return resp
+
+
+
 class AnthropicProvider:
     name = "anthropic"
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model):
         self.api_key = api_key
@@ -5322,15 +5479,15 @@ class AnthropicProvider:
         return out
 
     def chat(self, system, messages):
-        tools = [{"name": t["name"], "description": t["description"],
-                  "input_schema": {"type": "object",
-                                   "properties": _spec_schema(t)[0],
-                                   "required": _spec_schema(t)[1]}}
-                 for t in all_tool_specs()]
+        native = _native_tool_calls(self)
+        payload = {"model": self.model, "max_tokens": 8192,
+                   "system": system if native else _text_protocol_system(system),
+                   "messages": self._convert(
+                       messages if native else _messages_as_text(messages))}
+        if native:
+            payload["tools"] = self._tools_payload()
         data = _http_json(
-            "https://api.anthropic.com/v1/messages",
-            {"model": self.model, "max_tokens": 8192, "system": system,
-             "messages": self._convert(messages), "tools": tools},
+            "https://api.anthropic.com/v1/messages", payload,
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
         text, calls = "", []
         for block in data.get("content", []):
@@ -5350,9 +5507,10 @@ class AnthropicProvider:
                     call["args_raw"] = json.dumps(raw_input)
                 calls.append(call)
         usage = data.get("usage") or {}
-        return {"text": text, "tool_calls": calls,
+        resp = {"text": text, "tool_calls": calls,
                 "usage": {"input": usage.get("input_tokens", 0),
                           "output": usage.get("output_tokens", 0)}}
+        return resp if native else _finish_text_response(resp)
 
     def _tools_payload(self):
         return [{"name": t["name"], "description": t["description"],
@@ -5418,17 +5576,31 @@ class AnthropicProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
+        native = _native_tool_calls(self)
+        payload = {"model": self.model, "max_tokens": 8192,
+                   "system": system if native else _text_protocol_system(system),
+                   "messages": self._convert(
+                       messages if native else _messages_as_text(messages)),
+                   "stream": True}
+        if native:
+            payload["tools"] = self._tools_payload()
         events = _http_sse(
-            "https://api.anthropic.com/v1/messages",
-            {"model": self.model, "max_tokens": 8192, "system": system,
-             "messages": self._convert(messages), "tools": self._tools_payload(),
-             "stream": True},
+            "https://api.anthropic.com/v1/messages", payload,
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
-        return self._parse_stream(events, on_text)
+        if native:
+            return self._parse_stream(events, on_text)
+        # Buffer the stream: tool_call blocks are protocol, not prose
+        # for the user's terminal. Show the cleaned text once parsed.
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 class OpenAIProvider:
     name = "openai"
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model, base_url="https://api.openai.com/v1"):
         self.api_key = api_key
@@ -5455,16 +5627,15 @@ class OpenAIProvider:
         return out
 
     def chat(self, system, messages):
-        tools = [{"type": "function",
-                  "function": {"name": t["name"], "description": t["description"],
-                               "parameters": {"type": "object",
-                                              "properties": _spec_schema(t)[0],
-                                              "required": _spec_schema(t)[1]}}}
-                 for t in all_tool_specs()]
+        native = _native_tool_calls(self)
+        payload = {"model": self.model,
+                   "messages": self._convert(
+                       system if native else _text_protocol_system(system),
+                       messages if native else _messages_as_text(messages))}
+        if native:
+            payload["tools"] = self._tools_payload()
         data = _http_json(
-            self.base_url + "/chat/completions",
-            {"model": self.model, "messages": self._convert(system, messages),
-             "tools": tools},
+            self.base_url + "/chat/completions", payload,
             {"Authorization": "Bearer " + self.api_key})
         msg = (data.get("choices") or [{}])[0].get("message") or {}
         calls = []
@@ -5477,9 +5648,10 @@ class OpenAIProvider:
                 call["args_raw"] = fn.get("arguments") or ""
             calls.append(call)
         usage = data.get("usage") or {}
-        return {"text": msg.get("content") or "", "tool_calls": calls,
+        resp = {"text": msg.get("content") or "", "tool_calls": calls,
                 "usage": {"input": usage.get("prompt_tokens", 0),
                           "output": usage.get("completion_tokens", 0)}}
+        return resp if native else _finish_text_response(resp)
 
     def _tools_payload(self):
         return [{"type": "function",
@@ -5531,13 +5703,25 @@ class OpenAIProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
+        native = _native_tool_calls(self)
+        payload = {"model": self.model,
+                   "messages": self._convert(
+                       system if native else _text_protocol_system(system),
+                       messages if native else _messages_as_text(messages)),
+                   "stream": True,
+                   "stream_options": {"include_usage": True}}
+        if native:
+            payload["tools"] = self._tools_payload()
         events = _http_sse(
-            self.base_url + "/chat/completions",
-            {"model": self.model, "messages": self._convert(system, messages),
-             "tools": self._tools_payload(), "stream": True,
-             "stream_options": {"include_usage": True}},
+            self.base_url + "/chat/completions", payload,
             {"Authorization": "Bearer " + self.api_key})
-        return self._parse_stream(events, on_text)
+        if native:
+            return self._parse_stream(events, on_text)
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 def _model_env():
@@ -5552,6 +5736,7 @@ class GeminiProvider:
     same-role contents are merged — the API expects alternating turns.
     """
     name = "gemini"
+    supports_native_tool_calls = True
 
     def __init__(self, api_key, model):
         self.api_key = api_key
@@ -5616,20 +5801,30 @@ class GeminiProvider:
                 "usage": {"input": usage.get("promptTokenCount", 0),
                           "output": usage.get("candidatesTokenCount", 0)}}
 
+    def _payload(self, system, messages):
+        native = _native_tool_calls(self)
+        payload = {
+            "system_instruction": {"parts": [{
+                "text": system if native else _text_protocol_system(system)}]},
+            "contents": self._convert(
+                messages if native else _messages_as_text(messages))}
+        if native:
+            decls = [{"name": t["name"], "description": t["description"],
+                      "parameters": {"type": "object",
+                                     "properties": _spec_schema(t)[0],
+                                     "required": _spec_schema(t)[1]}}
+                     for t in all_tool_specs()]
+            payload["tools"] = [{"function_declarations": decls}]
+        return payload
+
     def chat(self, system, messages):
-        decls = [{"name": t["name"], "description": t["description"],
-                  "parameters": {"type": "object",
-                                 "properties": _spec_schema(t)[0],
-                                 "required": _spec_schema(t)[1]}}
-                 for t in all_tool_specs()]
         data = _http_json(
             "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
             % self.model,
-            {"system_instruction": {"parts": [{"text": system}]},
-             "contents": self._convert(messages),
-             "tools": [{"function_declarations": decls}]},
+            self._payload(system, messages),
             {"x-goog-api-key": self.api_key})
-        return self._parse(data)
+        resp = self._parse(data)
+        return resp if _native_tool_calls(self) else _finish_text_response(resp)
 
     def _parse_stream(self, events, on_text):
         text, calls = "", []
@@ -5645,19 +5840,18 @@ class GeminiProvider:
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
-        decls = [{"name": t["name"], "description": t["description"],
-                  "parameters": {"type": "object",
-                                 "properties": _spec_schema(t)[0],
-                                 "required": _spec_schema(t)[1]}}
-                 for t in all_tool_specs()]
         events = _http_sse(
             "https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse"
             % self.model,
-            {"system_instruction": {"parts": [{"text": system}]},
-             "contents": self._convert(messages),
-             "tools": [{"function_declarations": decls}]},
+            self._payload(system, messages),
             {"x-goog-api-key": self.api_key})
-        return self._parse_stream(events, on_text)
+        if _native_tool_calls(self):
+            return self._parse_stream(events, on_text)
+        resp = _finish_text_response(
+            self._parse_stream(events, lambda chunk: None))
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
 
 
 def _connector_key(credential_name):
@@ -5741,7 +5935,7 @@ def list_local_models(base_url, api_key=None, timeout=2.0):
     return _parse_model_list(data), None
 
 
-def make_provider(provider_name=None, model=None):
+def _make_provider(provider_name=None, model=None):
     provider_name = (provider_name or os.environ.get("NEXVORA_PROVIDER")
                      or os.environ.get("LOOPHALT_AGENT_PROVIDER")
                      or "").strip().lower()
@@ -5847,6 +6041,23 @@ def make_provider(provider_name=None, model=None):
         "(+ OPENAI_BASE_URL for an OpenAI-compatible endpoint), "
         "or use --provider ollama (or lmstudio, llamacpp, vllm) "
         "for a local model with no key")
+
+
+def make_provider(provider_name=None, model=None, text_tool_calls=None):
+    """Build a provider, applying the tool-calling capability flag.
+
+    ``text_tool_calls`` True marks the model as having no native
+    function calling (issue #31): tools go through the text
+    protocol instead. None (the default) reads
+    NEXVORA_TEXT_TOOL_CALLS; native models are otherwise untouched.
+    """
+    provider = _make_provider(provider_name, model)
+    if text_tool_calls is None:
+        text_tool_calls = os.environ.get(
+            "NEXVORA_TEXT_TOOL_CALLS", "").strip().lower() in (
+                "1", "true", "yes", "on")
+    provider.supports_native_tool_calls = not text_tool_calls
+    return provider
 
 
 # --------------------------------------------------------------------------
@@ -6268,7 +6479,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
-               "max_budget_usd"}
+               "max_budget_usd", "text_tool_calls"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -7454,6 +7665,9 @@ def validate_config_data(data, path=".nexvora.json"):
                   "an array of environment variable names", value)
     if "no_network" in data and not isinstance(data["no_network"], bool):
         error("no_network", "a boolean", data["no_network"])
+    if "text_tool_calls" in data and not isinstance(
+            data["text_tool_calls"], bool):
+        error("text_tool_calls", "a boolean", data["text_tool_calls"])
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
@@ -8389,6 +8603,8 @@ def _build_main_parser():
     ap.add_argument("--max-budget-usd", type=float, default=None, metavar="USD",
                     help="hard spending cap in USD for the session: the run stops cleanly with outcome budget_cap (exit 3) when estimated spend reaches it; same effect as max_budget_usd in .nexvora.json")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
+    ap.add_argument("--text-tool-calls", action="store_true",
+                    help="the model has no native function calling: present tools as a documented text protocol (fenced tool_call JSON blocks) and parse calls back from its replies; same effect as text_tool_calls: true in .nexvora.json or NEXVORA_TEXT_TOOL_CALLS=1")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
     sp_group = ap.add_mutually_exclusive_group()
     sp_group.add_argument("--system-prompt", default=None, metavar="TEXT",
@@ -8766,8 +8982,11 @@ def main(argv=None):
                 session_name = found[0]
         return run_rewind(ctx, session_name, ns.rewind)
     try:
-        provider = make_provider(ns.provider or cfg.get("provider"),
-                                 ns.model or cfg.get("model"))
+        provider = make_provider(
+            ns.provider or cfg.get("provider"),
+            ns.model or cfg.get("model"),
+            text_tool_calls=True if (ns.text_tool_calls
+                                     or cfg.get("text_tool_calls")) else None)
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2

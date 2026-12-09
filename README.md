@@ -298,6 +298,12 @@ transcript. The guard's budget follows the provider: 150k tokens for hosted
 models, 24k for the local presets (Ollama, LM Studio, llama.cpp, vLLM).
 If your local model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
 to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
+Models without native function calling work too: `--text-tool-calls`
+(or `text_tool_calls: true` in `.nexvora.json`, or
+`NEXVORA_TEXT_TOOL_CALLS=1`) presents the tools in the system prompt
+as a documented text protocol — one fenced `tool_call` JSON block
+per call — and parses calls back from the model's replies, with the
+same capped re-ask when a block cannot be parsed.
 
 ## The family
 
@@ -312,7 +318,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 491 tests, no network or API key —
+python3 -m unittest tests.selftest   # 501 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

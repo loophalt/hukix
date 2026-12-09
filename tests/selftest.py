@@ -3477,6 +3477,233 @@ class TestStreaming(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+class TestTextToolCalls(unittest.TestCase):
+    """Text-protocol tool calling (issue #31): models without native
+    function calling get the catalogue in the prompt, emit fenced
+    tool_call JSON blocks, and have them parsed back."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-text-tools-")
+        self.out = []
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=self.out.append)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _text_provider(self):
+        prov = la.OpenAIProvider("k", "small-model",
+                                 "http://localhost:11434/v1")
+        prov.supports_native_tool_calls = False
+        return prov
+
+    def test_parse_blocks(self):
+        text = ("Reading it.\n```tool_call\n"
+                "{\"name\": \"read_file\", \"args\": {\"path\": \"a.py\"}}\n"
+                "```\n```tool_call\n"
+                "{\"name\": \"grep\", \"arguments\": \"{\\\"pattern\\\": \\\"x\\\"}\"}\n"
+                "```")
+        clean, calls = la._parse_text_tool_calls(text)
+        self.assertEqual(clean, "Reading it.")
+        self.assertEqual(calls, [
+            {"id": "text-0", "name": "read_file", "args": {"path": "a.py"}},
+            {"id": "text-1", "name": "grep", "args": {"pattern": "x"}}])
+        # Plain prose is untouched and calls nothing.
+        self.assertEqual(la._parse_text_tool_calls("just an answer"),
+                         ("just an answer", []))
+
+    def test_parse_malformed_blocks_become_args_error(self):
+        for raw, name in (
+                ('{"name": "read_file", "args": {bad}}', "read_file"),
+                ('{"args": {}}', "unknown"),
+                ('{"name": "grep", "args": [1]}', "grep")):
+            with self.subTest(raw=raw):
+                clean, calls = la._parse_text_tool_calls(
+                    "```tool_call\n%s\n```" % raw)
+                self.assertEqual(clean, "")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["name"], name)
+                self.assertIn("args_error", calls[0])
+                self.assertEqual(calls[0]["args"], {})
+
+    def test_catalogue_and_history_rendering(self):
+        system = la._text_protocol_system("BASE")
+        self.assertTrue(system.startswith("BASE"))
+        self.assertIn("```tool_call", system)
+        self.assertIn("read_file(path: string (required)", system)
+        history = la._messages_as_text([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "1", "name": "read_file",
+                             "args": {"path": "a.py"}}]},
+            {"role": "tool", "tool_call_id": "1", "name": "read_file",
+             "content": "file body"}])
+        self.assertIn('"name": "read_file"', history[1]["content"])
+        self.assertEqual(history[2], {
+            "role": "user",
+            "content": "[tool result: read_file]\nfile body"})
+
+    def test_openai_text_mode_payload_and_parse(self):
+        captured = {}
+
+        def fake_http_json(url, payload, headers, **kw):
+            captured.update(payload)
+            return {"choices": [{"message": {"content":
+                    "```tool_call\n{\"name\": \"read_file\", "
+                    "\"args\": {\"path\": \"a.py\"}}\n```"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 6}}
+
+        with patch.object(la, "_http_json", fake_http_json):
+            resp = self._text_provider().chat("SYS", [
+                {"role": "user", "content": "read a.py"},
+                {"role": "tool", "tool_call_id": "x", "name": "grep",
+                 "content": "earlier"}])
+        self.assertNotIn("tools", captured)
+        system = captured["messages"][0]["content"]
+        self.assertIn("tool_call", system)
+        self.assertIn("read_file(", system)
+        self.assertIn("[tool result: grep]",
+                      captured["messages"][-1]["content"])
+        self.assertEqual(resp["tool_calls"], [
+            {"id": "text-0", "name": "read_file", "args": {"path": "a.py"}}])
+        self.assertEqual(resp["text"], "")
+
+    def test_native_mode_unaffected(self):
+        captured = {}
+        block = ("```tool_call\n{\"name\": \"read_file\", "
+                 "\"args\": {}}\n```")
+
+        def fake_http_json(url, payload, headers, **kw):
+            captured.update(payload)
+            return {"choices": [{"message": {"content": block}}],
+                    "usage": {}}
+
+        with patch.object(la, "_http_json", fake_http_json):
+            resp = la.OpenAIProvider("k", "m").chat(
+                "SYS", [{"role": "user", "content": "hi"}])
+        self.assertIn("tools", captured)
+        self.assertEqual(captured["messages"][0]["content"], "SYS")
+        # A native model's text is never reinterpreted as calls.
+        self.assertEqual(resp["text"], block)
+        self.assertEqual(resp["tool_calls"], [])
+
+    def test_anthropic_and_gemini_text_mode_payloads(self):
+        captured = {}
+
+        def fake_http_json(url, payload, headers, **kw):
+            captured[url] = payload
+            if "anthropic" in url:
+                return {"content": [{"type": "text", "text":
+                        "```tool_call\n{\"name\": \"grep\", "
+                        "\"args\": {\"pattern\": \"x\"}}\n```"}],
+                        "usage": {}}
+            return {"candidates": [{"content": {"parts": [{"text":
+                    "```tool_call\n{\"name\": \"grep\", "
+                    "\"args\": {\"pattern\": \"x\"}}\n```"}]}}],
+                    "usageMetadata": {}}
+
+        anthropic = la.AnthropicProvider("k", "m")
+        anthropic.supports_native_tool_calls = False
+        gemini = la.GeminiProvider("k", "m")
+        gemini.supports_native_tool_calls = False
+        with patch.object(la, "_http_json", fake_http_json):
+            a = anthropic.chat("SYS", [{"role": "user", "content": "hi"}])
+            g = gemini.chat("SYS", [{"role": "user", "content": "hi"}])
+        for payload in captured.values():
+            self.assertNotIn("tools", payload)
+        self.assertEqual(a["tool_calls"][0]["name"], "grep")
+        self.assertEqual(g["tool_calls"][0]["name"], "grep")
+
+    def test_streaming_buffers_protocol_blocks(self):
+        events = [
+            {"choices": [{"delta": {"content": "Working.\n```tool_"}}]},
+            {"choices": [{"delta": {"content":
+                "call\n{\"name\": \"grep\", \"args\": "
+                "{\"pattern\": \"x\"}}\n```"}}]},
+        ]
+        chunks = []
+        with patch.object(la, "_http_sse", lambda *a, **kw: events):
+            resp = self._text_provider().chat_stream(
+                "SYS", [{"role": "user", "content": "hi"}], chunks.append)
+        self.assertEqual("".join(chunks), "Working.")
+        self.assertEqual(resp["text"], "Working.")
+        self.assertEqual(resp["tool_calls"][0]["name"], "grep")
+
+    def test_capability_flag_plumbing(self):
+        with patch.dict(os.environ, {"NEXVORA_TEXT_TOOL_CALLS": "1"},
+                        clear=False):
+            prov = la.make_provider("ollama")
+            self.assertFalse(prov.supports_native_tool_calls)
+            prov = la.make_provider("ollama", text_tool_calls=False)
+            self.assertTrue(prov.supports_native_tool_calls)
+        with patch.dict(os.environ, {}, clear=True):
+            prov = la.make_provider("ollama", text_tool_calls=True)
+            self.assertFalse(prov.supports_native_tool_calls)
+            prov = la.make_provider("ollama")
+            self.assertTrue(prov.supports_native_tool_calls)
+        _warnings, errors = la.validate_config_data(
+            {"text_tool_calls": "yes"}, "test")
+        self.assertTrue(any("text_tool_calls" in e for e in errors))
+        _warnings, errors = la.validate_config_data(
+            {"text_tool_calls": True}, "test")
+        self.assertEqual(errors, [])
+
+    def test_full_turn_against_fake_text_model(self):
+        # A scripted OpenAI-compatible endpoint whose model can only
+        # answer in text: first a tool_call block, then plain prose.
+        replies = [
+            "Writing the file.\n```tool_call\n"
+            "{\"name\": \"write_file\", \"args\": "
+            "{\"path\": \"hello.txt\", \"content\": \"hello text\\n\"}}\n```",
+            "Done — hello.txt written.",
+        ]
+        payloads = []
+
+        def fake_http_json(url, payload, headers, **kw):
+            payloads.append(payload)
+            return {"choices": [{"message": {
+                "content": replies.pop(0)}}], "usage": {}}
+
+        messages = []
+        with patch.object(la, "_http_json", fake_http_json):
+            final = la.agent_turn(self._text_provider(), self.ctx,
+                                  messages, "write hello.txt")
+        self.assertEqual(final, "Done — hello.txt written.")
+        self.assertEqual(Path(self.tmp, "hello.txt").read_text(),
+                         "hello text\n")
+        self.assertEqual(len(payloads), 2)
+        for payload in payloads:
+            self.assertNotIn("tools", payload)
+        # Second request carries the result back in text form.
+        rendered = json.dumps(payloads[1]["messages"])
+        self.assertIn("[tool result: write_file]", rendered)
+        self.assertIn("tool_call", rendered)
+
+    def test_malformed_block_reasks_then_recovers(self):
+        replies = [
+            "```tool_call\n{\"name\": \"write_file\", \"args\": {bad}}\n```",
+            "```tool_call\n{\"name\": \"write_file\", \"args\": "
+            "{\"path\": \"x.txt\", \"content\": \"ok\"}}\n```",
+            "Done.",
+        ]
+
+        def fake_http_json(url, payload, headers, **kw):
+            return {"choices": [{"message": {
+                "content": replies.pop(0)}}], "usage": {}}
+
+        messages = []
+        with patch.object(la, "_http_json", fake_http_json):
+            final = la.agent_turn(self._text_provider(), self.ctx,
+                                  messages, "write x.txt")
+        self.assertEqual(final, "Done.")
+        self.assertEqual(Path(self.tmp, "x.txt").read_text(), "ok")
+        self.assertEqual(self.ctx.last_turn_requeries, 1)
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertTrue(any("malformed tool call for write_file" in r
+                            for r in results), results)
+
+
 class TestGemini(unittest.TestCase):
     def setUp(self):
         self.p = la.GeminiProvider("test-key", "gemini-3-flash-preview")
