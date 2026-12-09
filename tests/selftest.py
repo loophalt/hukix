@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -6083,6 +6084,367 @@ class TestOneShotExitCodes(unittest.TestCase):
         la.agent_turn(_LoopingProvider(), ctx2, [], "hi", max_steps=2)
         self.assertEqual(ctx2.last_turn_outcome, "step_cap")
 
+
+
+class _EditThenFailProvider:
+    """Scripted provider: reads, edits, then dies like a provider
+    outage on the next call (fixes #80)."""
+    name = "mock"
+    model = "mock-1"
+
+    def chat(self, system, messages):
+        calls = sum(1 for m in messages if m.get("role") == "assistant")
+        if calls == 0:
+            return {"text": "", "tool_calls": [
+                call("c1", "read_file", {"path": "hello.txt"})]}
+        if calls == 1:
+            return {"text": "", "tool_calls": [
+                call("c2", "write_file",
+                     {"path": "hello.txt", "content": "changed\n"})]}
+        raise la.ProviderError("unavailable", "provider down")
+
+
+class _EditThenInterruptProvider:
+    """Scripted provider: reads, edits, then raises KeyboardInterrupt
+    like a Ctrl-C mid-turn (fixes #80)."""
+    name = "mock"
+    model = "mock-1"
+
+    def chat(self, system, messages):
+        calls = sum(1 for m in messages if m.get("role") == "assistant")
+        if calls == 0:
+            return {"text": "", "tool_calls": [
+                call("c1", "read_file", {"path": "hello.txt"})]}
+        if calls == 1:
+            return {"text": "", "tool_calls": [
+                call("c2", "write_file",
+                     {"path": "hello.txt", "content": "changed\n"})]}
+        raise KeyboardInterrupt
+
+
+class TestRunReport(unittest.TestCase):
+    # Issue #80: partial-work preservation — on any abnormal
+    # termination Hukix writes a run report (task, stop reason, files
+    # changed with diff summary, last known todo state) next to the
+    # session, and the next resume surfaces it. Normal completions
+    # write no failure report.
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "hello.txt").write_text("hello\n", encoding="utf-8")
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        self.tmp.cleanup()
+
+    def _run_main(self, provider, argv):
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _report_path(self):
+        return Path(self.tmp.name) / ".nexvora" / "sessions" / "last.run-report.json"
+
+    def _report(self):
+        return json.loads(self._report_path().read_text(encoding="utf-8"))
+
+    def _edit_script(self, extra_steps):
+        """Read, edit hello.txt, set a todo, then `extra_steps`."""
+        steps = [
+            {"text": "", "tool_calls": [
+                call("c1", "read_file", {"path": "hello.txt"})]},
+            {"text": "", "tool_calls": [
+                call("c2", "write_file",
+                     {"path": "hello.txt", "content": "changed\n"})]},
+            {"text": "", "tool_calls": [
+                call("c3", "todo_write", {"items": [
+                    {"text": "finish the thing",
+                     "status": "in_progress"}]})]},
+        ]
+        return steps + extra_steps
+
+    def test_step_cap_writes_report(self):
+        # Three different kills, first way: the step cap.
+        looping = {"text": "", "tool_calls": [
+            call("cx", "read_file", {"path": "hello.txt"})]}
+        provider = ScriptedProvider(self._edit_script([looping, looping]))
+        provider.model = "mock-1"
+        rc, _out, _err = self._run_main(
+            provider, ["--max-steps", "5", "rewrite the thing"])
+        self.assertEqual(rc, 3)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "step_cap")
+        self.assertIn("rewrite the thing", report["task"])
+        self.assertEqual(report["session"], "last")
+        files = report["files_changed"]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["path"], "hello.txt")
+        self.assertEqual(files[0]["change"], "modified")
+        self.assertEqual((files[0]["lines_added"],
+                          files[0]["lines_removed"]), (1, 1))
+        self.assertIn("-hello", files[0]["diff"])
+        self.assertIn("+changed", files[0]["diff"])
+        self.assertEqual(report["todos"], [
+            {"text": "finish the thing", "status": "in_progress"}])
+        # The transcript survives too: resume has the turn to pick up.
+        data = la.load_session_data("last")
+        self.assertIsNotNone(data)
+        self.assertTrue(any(m.get("role") == "user"
+                            and "rewrite the thing" in str(m.get("content"))
+                            for m in data["messages"]))
+
+    def test_provider_error_writes_report(self):
+        # Second way: the provider dies mid-turn (outage).
+        rc, _out, err = self._run_main(_EditThenFailProvider(),
+                                       ["rewrite the thing"])
+        self.assertEqual(rc, 1)
+        self.assertIn("provider down", err)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "provider_error")
+        self.assertIn("provider down", report["detail"])
+        self.assertIn("rewrite the thing", report["task"])
+        self.assertEqual(report["files_changed"][0]["path"], "hello.txt")
+        self.assertIn("+changed", report["files_changed"][0]["diff"])
+        self.assertIsNotNone(la.load_session_data("last"))
+
+    def test_interrupt_writes_report(self):
+        # Third way: Ctrl-C mid-turn.
+        rc, _out, err = self._run_main(_EditThenInterruptProvider(),
+                                       ["rewrite the thing"])
+        self.assertEqual(rc, 130)
+        self.assertIn("(interrupted)", err)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "interrupted")
+        self.assertEqual(report["files_changed"][0]["change"], "modified")
+        self.assertIsNotNone(la.load_session_data("last"))
+
+    def test_malformed_call_writes_report(self):
+        # A fourth kill: the model keeps emitting malformed calls.
+        # (_GarbageThenValidProvider takes a list of tool-call lists.)
+        script = [
+            [call("c1", "read_file", {"path": "hello.txt"})],
+            [call("c2", "write_file",
+                  {"path": "hello.txt", "content": "changed\n"})],
+            [call("c3", "todo_write", {"items": [
+                {"text": "finish the thing", "status": "in_progress"}]})],
+            [_garbage_call("g1")],
+            [_garbage_call("g2")],
+            [_garbage_call("g3")],
+        ]
+        rc, _out, _err = self._run_main(_GarbageThenValidProvider(script),
+                                        ["rewrite the thing"])
+        self.assertEqual(rc, 1)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "malformed_call")
+        self.assertEqual(report["files_changed"][0]["path"], "hello.txt")
+
+    def test_normal_completion_writes_no_report_and_clears_stale(self):
+        rc, _out, _err = self._run_main(_CompletingProvider(), ["do it"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(self._report_path().exists())
+        # A stale report from an earlier abnormal run is cleared.
+        la.save_run_report("last", {"version": 1, "stop_reason": "step_cap",
+                                    "task": "old", "files_changed": [],
+                                    "todos": []})
+        self.assertTrue(self._report_path().exists())
+        rc, _out, _err = self._run_main(_CompletingProvider(), ["do it"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(self._report_path().exists())
+
+    def test_json_mode_reports_path_on_failure(self):
+        looping = {"text": "", "tool_calls": [
+            call("cx", "read_file", {"path": "hello.txt"})]}
+        provider = ScriptedProvider(self._edit_script([looping, looping]))
+        provider.model = "mock-1"
+        rc, out, _err = self._run_main(
+            provider, ["--json", "--max-steps", "5", "rewrite the thing"])
+        self.assertEqual(rc, 3)
+        data = json.loads(out)
+        self.assertEqual(data["outcome"], "step_cap")
+        self.assertTrue(str(data["run_report"]).endswith(
+            "last.run-report.json"))
+
+    def test_json_mode_reports_null_on_success(self):
+        rc, out, _err = self._run_main(_CompletingProvider(),
+                                       ["--json", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertIsNone(json.loads(out)["run_report"])
+
+    def test_resume_surfaces_report(self):
+        looping = {"text": "", "tool_calls": [
+            call("cx", "read_file", {"path": "hello.txt"})]}
+        provider = ScriptedProvider(self._edit_script([looping, looping]))
+        provider.model = "mock-1"
+        rc, _out, _err = self._run_main(
+            provider, ["--max-steps", "5", "rewrite the thing"])
+        self.assertEqual(rc, 3)
+        rc, out, _err = self._run_main(_CompletingProvider(),
+                                       ["--resume", "last", "finish it"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Last run ended abnormally (step_cap)", out)
+        self.assertIn("run report available", out)
+        self.assertIn("Task: rewrite the thing", out)
+        self.assertIn("Files changed: hello.txt (modified)", out)
+        self.assertIn("Still to do: finish the thing [in_progress]", out)
+        # The completing run cleared the report afterwards.
+        self.assertFalse(self._report_path().exists())
+
+    def test_repl_resume_surfaces_report(self):
+        la.save_session("last", [{"role": "user", "content": "hi"}],
+                        root=self.root)
+        la.save_run_report("last", {"version": 1,
+                                    "stop_reason": "provider_error",
+                                    "task": "rewrite the thing",
+                                    "files_changed": [
+                                        {"path": "hello.txt",
+                                         "change": "modified"}],
+                                    "todos": []})
+        ctx = la.Context(self.tmp.name, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        session = la.ReplSession(_CompletingProvider(), ctx, [],
+                                 la.build_system_prompt(ctx), {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/resume last", session)
+        self.assertTrue(result)
+        self.assertIn("Last run ended abnormally (provider_error)",
+                      out.getvalue())
+        self.assertIn("run report available", out.getvalue())
+
+    def test_build_report_diff_variants(self):
+        ctx = la.Context(self.tmp.name, auto_yes=True,
+                         require_prior_read=False,
+                         print_fn=lambda *a: None)
+        la.tool_write_file(ctx, "new.txt", "fresh\n")
+        (self.root / "gone.txt").write_text("bye\n", encoding="utf-8")
+        la.tool_read_file(ctx, "gone.txt")
+        la.tool_delete_file(ctx, "gone.txt")
+        la.tool_write_file(ctx, "hello.txt", "changed\n")
+        ctx.todos = [{"text": "done thing", "status": "done"},
+                     {"text": "open thing", "status": "pending"}]
+        report = la.build_run_report(ctx, "do the work", "step_cap")
+        by_path = {f["path"]: f for f in report["files_changed"]}
+        self.assertEqual(by_path["new.txt"]["change"], "created")
+        self.assertIn("+fresh", by_path["new.txt"]["diff"])
+        self.assertEqual(by_path["gone.txt"]["change"], "deleted")
+        self.assertIn("-bye", by_path["gone.txt"]["diff"])
+        self.assertEqual(by_path["hello.txt"]["change"], "modified")
+        self.assertEqual(report["todos"][1]["status"], "pending")
+        # Binary content never lands in a diff.
+        change, _a, _r, diff = la._run_report_diff(b"\x00\x01", b"\x00\x02",
+                                                   "x.bin")
+        self.assertEqual(change, "modified")
+        self.assertIn("binary file", diff)
+
+    def test_provisional_report_covers_unobserved_kill(self):
+        ctx = la.Context(self.tmp.name, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.session_name = "last"
+        path = la.begin_run_report(ctx, "last", "half-done work")
+        self.assertIsNotNone(path)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "in_progress")
+        self.assertIn("half-done work", report["task"])
+        # ... and a normal finish replaces it with nothing.
+        self.assertIsNone(la.finalise_run_report(
+            ctx, "last", "half-done work", "completed"))
+        self.assertFalse(self._report_path().exists())
+
+    def test_report_redacts_secrets(self):
+        secret = "REPORT-TEST-SECRET-12345"
+        with patch.dict(os.environ, {"REPORT_TEST_API_KEY": secret}):
+            ctx = la.Context(self.tmp.name, auto_yes=True,
+                             print_fn=lambda *a: None)
+            la.save_run_report("last", la.build_run_report(
+                ctx, "use key %s please" % secret, "step_cap"))
+        text = self._report_path().read_text(encoding="utf-8")
+        self.assertNotIn(secret, text)
+        self.assertIn("[redacted]", text)
+
+    def test_missing_or_corrupt_report_is_none(self):
+        self.assertIsNone(la.load_run_report("last"))
+        self._report_path().parent.mkdir(parents=True, exist_ok=True)
+        self._report_path().write_text("{not json", encoding="utf-8")
+        self.assertIsNone(la.load_run_report("last"))
+
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"),
+                         "SIGKILL is Unix-only")
+    def test_sigkill_leaves_provisional_report(self):
+        # The kill no handler can observe: a real subprocess run is
+        # SIGKILLed mid-turn (after its edit) and the provisional
+        # report — refreshed after every tool step — still holds the
+        # task, the edit and its diff.
+        driver = self.root / "driver.py"
+        driver.write_text(
+            "import sys, time\n"
+            "sys.path.insert(0, %r)\n"
+            "import nexvora as la\n"
+            "class SlowProvider:\n"
+            "    name = 'mock'\n"
+            "    model = 'mock-1'\n"
+            "    def __init__(self):\n"
+            "        self.calls = 0\n"
+            "    def chat(self, system, messages):\n"
+            "        self.calls += 1\n"
+            "        if self.calls == 1:\n"
+            "            return {'text': '', 'tool_calls': ["
+            "                {'id': 'c1', 'name': 'read_file',\n"
+            "                 'args': {'path': 'hello.txt'}}]}\n"
+            "        if self.calls == 2:\n"
+            "            return {'text': '', 'tool_calls': ["
+            "                {'id': 'c2', 'name': 'write_file',\n"
+            "                 'args': {'path': 'hello.txt',\n"
+            "                        'content': 'changed\\n'}}]}\n"
+            "        time.sleep(30)\n"
+            "        return {'text': 'done', 'tool_calls': []}\n"
+            "la.make_provider = lambda *a, **k: SlowProvider()\n"
+            "sys.exit(la.main(['--cwd', %r, '--max-steps', '40',\n"
+            "                  'rewrite the thing']))\n"
+            % (str(REPO_ROOT), str(self.root)), encoding="utf-8")
+        env = dict(os.environ, HOME=self.tmp.name)
+        proc = subprocess.Popen(
+            [sys.executable, str(driver)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=env)
+        try:
+            # Wait until the edit has landed in the provisional report,
+            # then kill mid-turn; fail loudly if the run never got there.
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                if self._report_path().is_file():
+                    try:
+                        report = self._report()
+                    except (OSError, ValueError):
+                        report = {}
+                    if any(f.get("path") == "hello.txt"
+                           for f in report.get("files_changed") or []):
+                        break
+                time.sleep(0.2)
+            else:
+                self.fail("driver never reached the edit")
+            proc.send_signal(signal.SIGKILL)
+            proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        report = self._report()
+        self.assertEqual(report["stop_reason"], "in_progress")
+        self.assertIn("rewrite the thing", report["task"])
+        self.assertEqual(report["files_changed"][0]["path"], "hello.txt")
+        self.assertIn("+changed", report["files_changed"][0]["diff"])
 
 
 class _GarbageThenValidProvider:
