@@ -291,8 +291,13 @@ model, shell allowlist prefixes, the shell environment allowlist,
 `UserPromptSubmit`, `Stop`, `SessionStart` — each receives a JSON event
 on stdin). `docs/hooks.md` documents the event contract, which events
 can block, and three complete, tested recipes in `examples/hooks/`
-(dangerous-command validator, auto-format on edit, scan on write). Run
-`nexvora config validate` to check that file without starting a
+(dangerous-command validator, auto-format on edit, scan on write). Config
+loads in three layers — personal defaults in `~/.nexvora/config.json`,
+checked-in project settings in `.nexvora.json`, and personal per-project
+overrides in `.nexvora.local.json` (gitignored); later layers override
+scalars and merge lists, and `nexvora config show` prints the effective
+config with each value's source layer. Run
+`nexvora config validate` to check every layer without starting a
 session; invalid values fail before provider or MCP startup. It also declares
 MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
 `url` with `transport` (`streamable-http`, default, or legacy `sse`)
@@ -331,7 +336,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 566 tests, no network or API key —
+python3 -m unittest tests.selftest   # 579 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
