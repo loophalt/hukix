@@ -1,6 +1,8 @@
 "use strict";
 
-// Nexvora for VS Code — a thin launcher over the Nexvora CLI.
+// Hukix for VS Code — a thin launcher over the Hukix CLI.
+// Command ids and the settings namespace keep their legacy
+// nexvora.* spelling so existing keybindings/settings survive.
 // The agent itself lives in the terminal (that is where its approvals,
 // streaming and REPL belong); this extension wires it into the editor:
 // open it, review the current diff, or start a one-prompt build.
@@ -31,9 +33,9 @@ function baseArgs() {
 
 function launch(extraArgs, name) {
   const cfg = vscode.workspace.getConfiguration("nexvora");
-  const command = cfg.get("command") || "nexvora";
+  const command = cfg.get("command") || "hukix";
   const terminal = vscode.window.createTerminal({
-    name: name || "Nexvora",
+    name: name || "Hukix",
     cwd: workspaceCwd(),
   });
   const parts = [command].concat(baseArgs(), extraArgs || []);
@@ -44,20 +46,20 @@ function launch(extraArgs, name) {
 
 function activate(context) {
   context.subscriptions.push(
-    vscode.commands.registerCommand("nexvora.open", () => launch([], "Nexvora"))
+    vscode.commands.registerCommand("nexvora.open", () => launch([], "Hukix"))
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("nexvora.review", () =>
-      launch(["--review"], "Nexvora Review"))
+      launch(["--review"], "Hukix Review"))
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("nexvora.buildPrompt", async () => {
       const prompt = await vscode.window.showInputBox({
-        prompt: "What should Nexvora build?",
+        prompt: "What should Hukix build?",
         placeHolder: "e.g. a landing page for a coffee shop with pricing and contact form",
       });
       if (!prompt) return;
-      launch([shellQuote(prompt)], "Nexvora Build");
+      launch([shellQuote(prompt)], "Hukix Build");
     })
   );
 }

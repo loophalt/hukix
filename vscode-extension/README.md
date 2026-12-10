@@ -1,22 +1,22 @@
-# Nexvora for VS Code
+# Hukix for VS Code
 
-A thin launcher that runs the [Nexvora](../README.md) terminal coding agent
+A thin launcher that runs the [Hukix](../README.md) terminal coding agent
 inside VS Code's integrated terminal — where its approvals, streaming and
 REPL already work exactly as designed.
 
 ## Commands
 
-- **Nexvora: Open Agent in Terminal** — starts an interactive Nexvora
+- **Hukix: Open Agent in Terminal** — starts an interactive Hukix
   session rooted at the workspace folder.
-- **Nexvora: Review Current Diff** — runs `nexvora --review`: a read-only,
+- **Hukix: Review Current Diff** — runs `hukix --review`: a read-only,
   structured review of your uncommitted changes, with a Loophalt scan of
   the changed files.
-- **Nexvora: Build From a Prompt…** — asks for one prompt and starts a
+- **Hukix: Build From a Prompt…** — asks for one prompt and starts a
   one-shot build session with it.
 
 ## Settings
 
-- `nexvora.command` — how to launch the agent (default `nexvora`; point it
+- `nexvora.command` — how to launch the agent (default `hukix`; point it
   at a full path if the CLI is not on your PATH).
 - `nexvora.provider` — one of `anthropic`, `openai`, `openai-compatible`,
   `compatible`, `ollama`, `lmstudio`, `llamacpp`, `vllm`, `gemini`, `moonshot`,
@@ -29,3 +29,6 @@ REPL already work exactly as designed.
 Copy this folder into your VS Code extensions directory
 (`~/.vscode/extensions/loophalt.nexvora-0.1.0/`) and reload the window,
 or package it with `vsce package` and install the `.vsix`.
+
+Command ids and settings keep their legacy `nexvora.*` spelling
+so existing keybindings and settings keep working.
