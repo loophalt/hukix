@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Config hierarchy: user, project and project-local config with clear
+  precedence (fixes #84). Personal defaults live in
+  `~/.nexvora/config.json`, checked-in project settings in
+  `.nexvora.json`, and personal per-project overrides in
+  `.nexvora.local.json` (gitignored). Later layers override scalars,
+  lists concatenate (duplicates removed) and dicts merge key-wise;
+  `nexvora config show` prints the effective config with each value's
+  source layer annotated, `nexvora config validate` and `nexvora
+  doctor` check every layer, and CLI flags still override all layers
+  for the run. 13 new selftests (579 total).
 - `/diff` command: show everything the session has changed (fixes
   #39). After a long session `/diff` prints a unified diff per
   changed file with added/removed line counts, using `git diff` in a

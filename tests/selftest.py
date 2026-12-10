@@ -1757,6 +1757,161 @@ class TestV03Features(unittest.TestCase):
                 os.environ.pop("HOME", None)
 
 
+class TestConfigHierarchy(unittest.TestCase):
+    """Config hierarchy (issue #84): user < project < project-local,
+    lists merge, `config show` annotates sources, flags win."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-config-")
+        self.root = Path(self.tmp)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self._home_patch = patch.dict(os.environ, {"HOME": str(self.home)})
+        self._home_patch.start()
+
+    def tearDown(self):
+        self._home_patch.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, layer, data):
+        if layer == "user":
+            p = self.home / ".nexvora" / "config.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+        elif layer == "project":
+            p = self.root / ".nexvora.json"
+        else:
+            p = self.root / ".nexvora.local.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return p
+
+    def _write_layers(self):
+        self._write("user", {"provider": "ollama", "model": "user-model",
+                             "max_steps": 5, "allow_shell": ["git", "ls"]})
+        self._write("project", {"model": "project-model",
+                                "allow_shell": ["ls", "cat"]})
+        self._write("project-local", {"model": "local-model", "max_steps": 9,
+                                      "allow_shell": ["make"]})
+
+    def test_layers_resolve_in_precedence_order(self):
+        self._write_layers()
+        cfg = la.load_config(self.tmp)
+        self.assertEqual(cfg["provider"], "ollama")  # user only
+        self.assertEqual(cfg["model"], "local-model")  # local beats project
+        self.assertEqual(cfg["max_steps"], 9)  # local beats user
+
+    def test_lists_merge_across_layers_and_deduplicate(self):
+        self._write_layers()
+        cfg = la.load_config(self.tmp)
+        self.assertEqual(cfg["allow_shell"], ["git", "ls", "cat", "make"])
+        _cfg, sources = la.load_config_with_sources(self.tmp)
+        self.assertEqual(sources["allow_shell"],
+                         "user, project, project-local")
+
+    def test_dicts_merge_key_wise(self):
+        self._write("user", {"mcp_servers": {
+            "docs": {"command": ["npx", "docs"]}}})
+        self._write("project", {"mcp_servers": {
+            "docs": {"command": ["npx", "docs-v2"]},
+            "other": {"url": "https://example.test"}}})
+        cfg = la.load_config(self.tmp)
+        self.assertEqual(cfg["mcp_servers"]["docs"]["command"],
+                         ["npx", "docs-v2"])
+        self.assertIn("other", cfg["mcp_servers"])
+        _cfg, sources = la.load_config_with_sources(self.tmp)
+        self.assertEqual(sources["mcp_servers"], "user, project")
+
+    def test_sources_annotate_each_layer(self):
+        self._write_layers()
+        _cfg, sources = la.load_config_with_sources(self.tmp)
+        self.assertEqual(sources["provider"], "user")
+        self.assertEqual(sources["model"], "project-local")
+        self.assertEqual(sources["max_steps"], "project-local")
+
+    def test_missing_layers_are_empty(self):
+        cfg, sources = la.load_config_with_sources(self.tmp)
+        self.assertEqual(cfg, {})
+        self.assertEqual(sources, {})
+
+    def test_invalid_user_layer_fails_load(self):
+        self._write("user", {"provider": "bogus"})
+        with self.assertRaisesRegex(la.ToolError, "config.json"):
+            la.load_config(self.tmp)
+
+    def test_config_show_prints_sources(self):
+        self._write_layers()
+        with patch("sys.stdout", new_callable=io.StringIO) as buf:
+            rc = la.main(["config", "show", "--cwd", self.tmp])
+        self.assertEqual(rc, 0)
+        text = buf.getvalue()
+        self.assertIn('provider: "ollama" (user)', text)
+        self.assertIn('model: "local-model" (project-local)', text)
+        self.assertIn('allow_shell: ["git", "ls", "cat", "make"] '
+                      "(user, project, project-local)", text)
+        self.assertIn("# user: ", text)
+        self.assertIn("Precedence: user < project < project-local", text)
+
+    def test_config_show_empty_config(self):
+        with patch("sys.stdout", new_callable=io.StringIO) as buf:
+            rc = la.main(["config", "show", "--cwd", self.tmp])
+        self.assertEqual(rc, 0)
+        self.assertIn("(no config values set", buf.getvalue())
+
+    def test_config_show_invalid_layer_exits_2(self):
+        self._write("project-local", {"provider": "bogus"})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["config", "show", "--cwd", self.tmp])
+        self.assertEqual(rc, 2)
+        self.assertIn(".nexvora.local.json", err.getvalue())
+
+    def test_config_validate_checks_all_layers(self):
+        self._write("user", {"provider": "bogus"})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["config", "validate", "--cwd", self.tmp])
+        self.assertEqual(rc, 2)
+        self.assertIn("config.json", err.getvalue())
+
+    def test_cli_flags_override_all_layers(self):
+        self._write_layers()
+        seen = {}
+
+        def fake_provider(name, model=None):
+            seen["provider"] = name
+            seen["model"] = model
+            provider = ScriptedProvider([{"text": "done", "tool_calls": []}])
+            provider.model = model
+            return provider
+
+        with patch.object(la, "make_provider", fake_provider), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            rc = la.main(["--cwd", self.tmp, "--provider", "ollama",
+                          "--model", "flag-model", "hi"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, {"provider": "ollama",
+                                "model": "flag-model"})
+        with patch.object(la, "make_provider", fake_provider), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            rc = la.main(["--cwd", self.tmp, "hi"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, {"provider": "ollama",
+                                "model": "local-model"})
+
+    def test_local_file_is_gitignored(self):
+        text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn(".nexvora.local.json", text)
+
+    def test_doctor_config_check_covers_user_layer(self):
+        self._write("user", {"provider": "bogus"})
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        checks = la.run_doctor_checks(ctx, check_endpoint=False)
+        by_name = {c["name"]: c for c in checks}
+        self.assertEqual(by_name["Config"]["status"], "fail")
+        self.assertIn("config.json", by_name["Config"]["detail"])
+        self.assertIn("config validate", by_name["Config"]["fix"])
+
+
 class TestListFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -8650,7 +8805,7 @@ class TestShellCompletions(unittest.TestCase):
         for provider in sorted(la.CONFIG_PROVIDERS):
             self.assertIn(provider, script, provider)
         for word in ("completions", "config", "run", "runs", "sessions",
-                     "export", "validate", "bash", "zsh"):
+                     "export", "validate", "show", "bash", "zsh"):
             self.assertIn(word, script, word)
         self.assertIn("complete -F _nexvora_complete hukix nexvora",
                       script)
@@ -8672,7 +8827,7 @@ class TestShellCompletions(unittest.TestCase):
         for provider in sorted(la.CONFIG_PROVIDERS):
             self.assertIn(provider, script, provider)
         for word in ("completions", "config", "run", "runs", "sessions",
-                     "export", "validate",
+                     "export", "validate", "show",
                      "bash", "zsh", "fish", "__nexvora_sessions"):
             self.assertIn(word, script, word)
         self.assertIn("complete -c nexvora", script)
@@ -8720,6 +8875,9 @@ class TestShellCompletions(unittest.TestCase):
         self.assertEqual(
             self._bash_complete(["nexvora", "--resume", ""], 2),
             ["alpha", "beta"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "config", ""], 2),
+            ["validate", "show"])
         self.assertEqual(
             self._bash_complete(["nexvora", "sessions", ""], 2), ["export"])
         self.assertEqual(
