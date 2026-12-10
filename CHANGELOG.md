@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Existing-project mode: detect the stack and extend it (fixes #94).
+  At session start the project stack is identified from marker files
+  (`package.json` with framework configs like `next.config.*` /
+  `tailwind.config.*`, `pyproject.toml` / `requirements.txt` /
+  `manage.py`, `go.mod`, `Cargo.toml`, and monorepo workspaces with
+  their subpackages), recorded in session state (saved and restored
+  with the session), and shown to the user once — `Detected: Next.js
+  15 + Tailwind — using npm run build`. The plan/build pipeline gets
+  the detected stack and the project's real build/test/dev/lint
+  commands (package.json scripts via its package manager, `uv run
+  pytest`, `go test ./...`, …) in the system prompt and extends the
+  project in place; `scaffold_project` refuses to drop a greenfield
+  template beside an existing project unless `force: true` marks an
+  explicitly separate new app. Detection is correctable via the
+  `project_stack` config key (label/language/framework/
+  package_manager/*_command overrides, or `false` to disable). 8 new
+  selftests cover Next.js+Tailwind, FastAPI, Go and monorepo fixtures
+  (617 total).
+
 - `view_image` tool: let the model inspect screenshots and image files (fixes #19). `view_image` loads a local image (png, jpg, gif, webp) inside the project root and sends it to the model in the provider's native image format — an Anthropic image block, an OpenAI `image_url` part, or Gemini `inlineData`. Providers without vision support (the scripted fake provider, and local presets whose default models are text-only) get a clear model-readable error instead of a failed turn. Images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the stated limit; `read_file` on an image now points at `view_image`. 18 new selftests (591 total).
 - Worktree-isolated sub-agents for safe parallel edits (fixes #62).
   `spawn_agent` and `spawn_agents` accept `isolation: "worktree"`,

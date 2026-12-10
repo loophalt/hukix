@@ -187,16 +187,24 @@ a `.vsix`; settings and the command list are in
 
 ## What it does on a build
 
-1. **Plans** — a visible todo list (`todo_write`) before any file is touched
-2. **Scaffolds** — deterministic templates (plain HTML, Flask, FastAPI,
-   Express, Next.js); the HTML scaffold ships SEO-ready: unique
-   title/meta per page, Open Graph, canonical, JSON-LD, sitemap.xml,
-   robots.txt
-3. **Writes + builds** — runs the real build/tests; failures are parsed
-   and fed back into a fix loop
-4. **Scans** — Loophalt checks the generated code; critical/high
+1. **Detects** — in an existing project, the stack is identified from
+   its marker files (`package.json`, `pyproject.toml`, `go.mod`,
+   framework configs, monorepo workspaces), shown once
+   (`Detected: Next.js 15 + Tailwind — using npm run build`), recorded
+   in session state, and extended in place; correct it with the
+   `project_stack` config key (or `"project_stack": false` to turn
+   detection off)
+2. **Plans** — a visible todo list (`todo_write`) before any file is touched
+3. **Scaffolds** — only in a greenfield directory: deterministic
+   templates (plain HTML, Flask, FastAPI, Express, Next.js); the HTML
+   scaffold ships SEO-ready: unique title/meta per page, Open Graph,
+   canonical, JSON-LD, sitemap.xml, robots.txt
+4. **Writes + builds** — runs the project's real build/test commands
+   (the ones its markers declare, not template defaults); failures are
+   parsed and fed back into a fix loop
+5. **Scans** — Loophalt checks the generated code; critical/high
    findings go back through the fix loop, never silently passed
-5. **SEO pass** — for site work it profiles first with `site_info`,
+6. **SEO pass** — for site work it profiles first with `site_info`,
    then builds to the checklist; after the build `site_check` audits
    the generated pages (titles, meta, H1, alt text, links, oversized
    assets) and findings go back through the fix loop like scan findings
@@ -211,7 +219,7 @@ a `.vsix`; settings and the command list are in
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
 | `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
-| `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
+| `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) for greenfield directories; refused when an existing project is detected in the root (extend it instead) unless `force: true` for an explicitly separate new app |
 | `read_url` | Fetch a web page as clean text |
 | `web_search` | Search the web via the Yep Search API (Ahrefs index); key from `YEP_API_KEY`, otherwise falls back to keyless DuckDuckGo Lite |
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
@@ -331,7 +339,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 609 tests, no network or API key —
+python3 -m unittest tests.selftest   # 617 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

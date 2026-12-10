@@ -429,13 +429,19 @@ TOOL_SPECS = [
         "description": ("Start a new website/app from a built-in template: 'html' (static site), "
                         "'flask', 'fastapi', 'express', 'nextjs'. Writes a complete runnable "
                         "project skeleton into a new directory. Use this FIRST when the user asks "
-                        "for a new website or app, then customise the files."),
+                        "for a new website or app in an empty/greenfield directory, then customise "
+                        "the files. When an existing project is detected in the root (see the "
+                        "detected-stack note in your instructions), extend that project with its "
+                        "real build/test commands instead — scaffolding beside it is refused "
+                        "unless force=true, which is only for a separate new app the user "
+                        "explicitly asked for."),
         "input_schema": {
             "type": "object",
             "properties": {
                 "template": {"type": "string", "enum": ["html", "flask", "fastapi", "express", "nextjs"]},
                 "name": {"type": "string", "description": "Project name, e.g. 'Sunrise Bakery'"},
                 "directory": {"type": "string", "description": "Target directory (default: slug of the name)"},
+                "force": {"type": "boolean", "description": "Scaffold a separate new app even though an existing project was detected in the root; only when the user explicitly asked for a separate app instead of extending the existing project"},
             },
             "required": ["template", "name"],
         },
@@ -852,7 +858,8 @@ class Context:
                  append_system_prompt=None, require_prior_read=True,
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
                  shell_env_allowlist=None, no_network=False,
-                 interactive=False, small_model=None):
+                 interactive=False, small_model=None,
+                 project_stack=None, project_stack_override=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -889,6 +896,16 @@ class Context:
         # Name of the session this context belongs to, when known;
         # recorded as the origin of auto-memory facts (issue #50).
         self.session_name = None
+        # Existing-project detection (issue #94): the stack detected
+        # from the root's marker files, recorded in session state and
+        # shown to the user once. Detected lazily by
+        # ensure_project_stack (build_system_prompt / scaffold /
+        # main) so constructing a Context never scans the disk;
+        # project_stack_override is the project_stack config value.
+        self.project_stack = project_stack
+        self.project_stack_override = project_stack_override
+        self._project_stack_detected = project_stack is not None
+        self._project_stack_announced = False
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
         # Image payload for the next tool message (issue #19):
@@ -2295,6 +2312,535 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 
 
 # --------------------------------------------------------------------------
+# Existing-project detection (issue #94): identify the stack of the
+# project already in the directory — from its marker files — so the
+# plan/build pipeline extends it with its real build/test commands
+# instead of scaffolding a greenfield template over it.
+#
+# detect_project_stack() returns a JSON-safe dict (it is recorded in
+# the saved session state):
+#   {label, language, framework, version, stack: [...], name,
+#    package_manager, markers: [...], commands: {build/test/dev/lint},
+#    packages: [{path, label, ...}], monorepo, source}
+# or None when no marker files exist (a genuinely empty/greenfield
+# directory). Commands are only ever ones the project itself declares
+# (package.json scripts, manage.py, go/cargo toolchains) — never
+# template defaults invented for a stack that did not declare them.
+# A `project_stack` object in .nexvora.json corrects the detection
+# (label/language/framework/package_manager/*_command), and
+# `"project_stack": false` turns detection off entirely.
+# --------------------------------------------------------------------------
+
+PROJECT_STACK_OVERRIDE_KEYS = {
+    "label", "language", "framework", "package_manager",
+    "build_command", "test_command", "dev_command", "lint_command",
+}
+
+# Framework config files that identify a stack even when the matching
+# dependency is not (yet) in package.json.
+_NODE_FRAMEWORK_CONFIGS = (
+    (("next.config.js", "next.config.mjs", "next.config.ts",
+      "next.config.cjs"), "Next.js"),
+    (("nuxt.config.js", "nuxt.config.ts"), "Nuxt"),
+    (("astro.config.js", "astro.config.mjs", "astro.config.ts"),
+     "Astro"),
+    (("svelte.config.js", "svelte.config.mjs"), "Svelte"),
+    (("angular.json",), "Angular"),
+    (("vite.config.js", "vite.config.mjs", "vite.config.ts"), "Vite"),
+)
+_TAILWIND_CONFIGS = ("tailwind.config.js", "tailwind.config.mjs",
+                     "tailwind.config.ts", "tailwind.config.cjs")
+# (dependency name, display name) in priority order: the first match
+# is the primary framework, so Next.js wins over the React under it.
+_NODE_FRAMEWORKS = (
+    ("next", "Next.js"), ("nuxt", "Nuxt"), ("@angular/core", "Angular"),
+    ("@sveltejs/kit", "SvelteKit"), ("astro", "Astro"),
+    ("vue", "Vue"), ("svelte", "Svelte"), ("react", "React"),
+    ("@nestjs/core", "NestJS"), ("express", "Express"),
+    ("fastify", "Fastify"), ("vite", "Vite"),
+)
+_NODE_LOCKFILES = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+                   ("bun.lockb", "bun"), ("bun.lock", "bun"),
+                   ("package-lock.json", "npm"))
+
+
+def _stack_read_text(path, limit=262144):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+    except OSError:
+        return ""
+
+
+def _stack_version(spec):
+    """The major version a dependency spec pins, e.g. '^15.0.0' -> '15'.
+
+    Returns None for specs that do not name a version ('*', 'latest',
+    a git URL), so the label never invents one.
+    """
+    match = re.search(r"(\d+)(?:\.\d+)?", str(spec or ""))
+    if not match or str(spec).strip() in ("*", "latest"):
+        return None
+    if "://" in str(spec) or str(spec).startswith(("git", "file:")):
+        return None
+    return match.group(1)
+
+
+def _node_package_manager(directory, root, pkg):
+    declared = str(pkg.get("packageManager") or "").split("@")[0].strip()
+    if declared in ("npm", "pnpm", "yarn", "bun"):
+        return declared
+    for base in (directory, root):
+        if base is None:
+            continue
+        for lockfile, manager in _NODE_LOCKFILES:
+            if (base / lockfile).is_file():
+                return manager
+    return "npm"
+
+
+def _detect_node_stack(directory, rel, root):
+    pkg_path = directory / "package.json"
+    if not pkg_path.is_file():
+        return None
+    try:
+        pkg = json.loads(_stack_read_text(pkg_path))
+    except ValueError:
+        pkg = {}
+    if not isinstance(pkg, dict):
+        pkg = {}
+    deps = {}
+    for field in ("dependencies", "devDependencies", "peerDependencies"):
+        value = pkg.get(field)
+        if isinstance(value, dict):
+            deps.update(value)
+    markers = ["package.json" if rel == "." else "%s/package.json" % rel]
+    framework = version = None
+    for dep, label in _NODE_FRAMEWORKS:
+        if dep in deps:
+            framework, version = label, _stack_version(deps[dep])
+            break
+    for configs, label in _NODE_FRAMEWORK_CONFIGS:
+        present = [c for c in configs if (directory / c).is_file()]
+        if present:
+            markers.extend(c if rel == "." else "%s/%s" % (rel, c)
+                           for c in present)
+            if framework is None:
+                framework = label
+    tailwind = "tailwindcss" in deps or any(
+        (directory / c).is_file() for c in _TAILWIND_CONFIGS)
+    if tailwind:
+        for config in _TAILWIND_CONFIGS:
+            if (directory / config).is_file():
+                markers.append(config if rel == "."
+                               else "%s/%s" % (rel, config))
+    typescript = "typescript" in deps or (directory / "tsconfig.json").is_file()
+    if (directory / "tsconfig.json").is_file():
+        markers.append("tsconfig.json" if rel == "."
+                       else "%s/tsconfig.json" % rel)
+    manager = _node_package_manager(directory, root, pkg)
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) \
+        else {}
+    commands = {}
+    for script in ("build", "test", "dev", "lint"):
+        if isinstance(scripts.get(script), str) and scripts[script].strip():
+            # The project's own script, run the way its package
+            # manager runs scripts — never a template default.
+            commands[script] = ("%s test" % manager
+                                if script == "test" and manager == "npm"
+                                else "%s run %s" % (manager, script))
+    workspaces = pkg.get("workspaces")
+    workspace_globs = []
+    if isinstance(workspaces, list):
+        workspace_globs = [w for w in workspaces if isinstance(w, str)]
+    elif isinstance(workspaces, dict) and isinstance(
+            workspaces.get("packages"), list):
+        workspace_globs = [w for w in workspaces["packages"]
+                           if isinstance(w, str)]
+    stack = []
+    if framework:
+        stack.append(framework + (" " + version if version else ""))
+    if tailwind:
+        stack.append("Tailwind")
+    if typescript:
+        stack.append("TypeScript")
+    if not stack:
+        stack.append("Node.js")
+    if workspace_globs:
+        label = "Monorepo (%s workspaces)" % manager
+        framework = framework or "Monorepo"
+    else:
+        label = " + ".join(stack[:2])
+    return {
+        "label": label,
+        "language": "TypeScript" if typescript else "JavaScript",
+        "framework": framework,
+        "version": version,
+        "stack": stack,
+        "name": pkg.get("name") if isinstance(pkg.get("name"), str) else None,
+        "package_manager": manager,
+        "markers": markers,
+        "commands": commands,
+        "path": rel,
+        "workspace_globs": workspace_globs,
+    }
+
+
+def _python_dependency(text, name):
+    """True when a pyproject/requirements text declares ``name``."""
+    pattern = r"(?im)(?:^|[\s\"'\[\],])%s(?:\s*(?:[<>=!~;\[\"']|$))" \
+        % re.escape(name)
+    return re.search(pattern, text) is not None
+
+
+def _detect_python_stack(directory, rel, root):
+    marker_names = [name for name in
+                    ("pyproject.toml", "requirements.txt", "setup.py",
+                     "manage.py", "Pipfile")
+                    if (directory / name).is_file()]
+    if not marker_names:
+        return None
+    pyproject = _stack_read_text(directory / "pyproject.toml")
+    requirements = _stack_read_text(directory / "requirements.txt")
+    declared = pyproject + "\n" + requirements
+    framework = None
+    for dep, label in (("django", "Django"), ("fastapi", "FastAPI"),
+                       ("flask", "Flask")):
+        if _python_dependency(declared, dep):
+            framework = label
+            break
+    if framework is None and (directory / "manage.py").is_file():
+        framework = "Django"
+    version_match = re.search(
+        r"requires-python\s*=\s*[\"'][^\"']*?(\d+\.\d+)", pyproject)
+    version = version_match.group(1) if version_match else None
+    name_match = re.search(r"(?ms)^\[project\].*?^name\s*=\s*[\"']([^\"']+)",
+                           pyproject)
+    commands = {}
+    if (directory / "manage.py").is_file():
+        commands["test"] = "python3 manage.py test"
+        commands["dev"] = "python3 manage.py runserver"
+    elif (_python_dependency(declared, "pytest")
+          or "[tool.pytest" in pyproject
+          or (directory / "pytest.ini").is_file()):
+        if (directory / "uv.lock").is_file() or (root / "uv.lock").is_file():
+            commands["test"] = "uv run pytest"
+        elif (directory / "poetry.lock").is_file() \
+                or (root / "poetry.lock").is_file():
+            commands["test"] = "poetry run pytest"
+        else:
+            commands["test"] = "pytest"
+    else:
+        for candidate in ("tests", "test"):
+            if (directory / candidate).is_dir():
+                commands["test"] = ("python3 -m unittest discover -s %s"
+                                    % candidate)
+                break
+    if "[build-system]" in pyproject:
+        commands["build"] = "python3 -m build"
+    python_label = "Python" + (" " + version if version else "")
+    label = ("%s (%s)" % (framework, python_label) if framework
+             else python_label)
+    return {
+        "label": label,
+        "language": "Python",
+        "framework": framework,
+        "version": version,
+        "stack": [part for part in (framework, python_label) if part],
+        "name": name_match.group(1) if name_match else None,
+        "package_manager": ("uv" if (directory / "uv.lock").is_file()
+                            else "poetry"
+                            if (directory / "poetry.lock").is_file()
+                            else "pip"),
+        "markers": [name if rel == "." else "%s/%s" % (rel, name)
+                    for name in marker_names],
+        "commands": commands,
+        "path": rel,
+        "workspace_globs": [],
+    }
+
+
+def _detect_go_stack(directory, rel, root):
+    go_mod = directory / "go.mod"
+    if not go_mod.is_file():
+        return None
+    text = _stack_read_text(go_mod)
+    module = re.search(r"(?m)^module\s+(\S+)", text)
+    version = re.search(r"(?m)^go\s+(\d+\.\d+)", text)
+    framework = None
+    for dep, label in (("github.com/gin-gonic/gin", "Gin"),
+                       ("github.com/labstack/echo", "Echo"),
+                       ("github.com/gofiber/fiber", "Fiber"),
+                       ("github.com/go-chi/chi", "Chi")):
+        if dep in text:
+            framework = label
+            break
+    go_label = "Go" + (" " + version.group(1) if version else "")
+    return {
+        "label": go_label + (" + " + framework if framework else ""),
+        "language": "Go",
+        "framework": framework,
+        "version": version.group(1) if version else None,
+        "stack": [part for part in (go_label, framework) if part],
+        "name": module.group(1) if module else None,
+        "package_manager": "go",
+        "markers": ["go.mod" if rel == "." else "%s/go.mod" % rel],
+        "commands": {"build": "go build ./...", "test": "go test ./..."},
+        "path": rel,
+        "workspace_globs": [],
+    }
+
+
+def _detect_rust_stack(directory, rel, root):
+    cargo = directory / "Cargo.toml"
+    if not cargo.is_file():
+        return None
+    text = _stack_read_text(cargo)
+    name = re.search(r"(?ms)^\[package\].*?^name\s*=\s*[\"']([^\"']+)", text)
+    return {
+        "label": "Rust",
+        "language": "Rust",
+        "framework": None,
+        "version": None,
+        "stack": ["Rust"],
+        "name": name.group(1) if name else None,
+        "package_manager": "cargo",
+        "markers": ["Cargo.toml" if rel == "." else "%s/Cargo.toml" % rel],
+        "commands": {"build": "cargo build", "test": "cargo test"},
+        "path": rel,
+        "workspace_globs": [],
+    }
+
+
+_STACK_DETECTORS = (_detect_node_stack, _detect_python_stack,
+                    _detect_go_stack, _detect_rust_stack)
+_STACK_SKIP_DIRS = {".git", ".nexvora", ".hukix", "node_modules",
+                    "__pycache__", ".venv", "venv", "dist", "build",
+                    "target", ".next"}
+
+
+def _detect_stack_at(directory, rel, root):
+    """The stack declared in one directory, or None.
+
+    When several ecosystems declare markers side by side (a Next.js
+    front end with a Python API at the same root), the first detector
+    wins as primary and the rest are recorded in ``also_detected`` so
+    nothing the scan verified is silently dropped.
+    """
+    found = []
+    for detector in _STACK_DETECTORS:
+        stack = detector(directory, rel, root)
+        if stack is not None:
+            found.append(stack)
+    if not found:
+        return None
+    primary = found[0]
+    if len(found) > 1:
+        primary["also_detected"] = [s["label"] for s in found[1:]]
+        for other in found[1:]:
+            primary["markers"].extend(other["markers"])
+    return primary
+
+
+def _workspace_globs(root, root_stack):
+    globs = list((root_stack or {}).get("workspace_globs") or [])
+    pnpm_workspace = root / "pnpm-workspace.yaml"
+    if pnpm_workspace.is_file():
+        for line in _stack_read_text(pnpm_workspace).splitlines():
+            match = re.match(r"\s*-\s*[\"']?([^\"'\s]+)", line)
+            if match:
+                globs.append(match.group(1))
+    return globs
+
+
+def _detect_subpackages(root, root_stack):
+    """Stacks of monorepo subpackages (issue #94).
+
+    Candidates come from the declared workspace globs plus the
+    conventional packages/ apps/ services/ libs/ containers, one
+    level deep. Only directories with their own marker files count.
+    """
+    candidates = {}
+
+    def consider(directory):
+        try:
+            rel = str(directory.relative_to(root))
+        except ValueError:
+            return
+        if rel == "." or directory.name in _STACK_SKIP_DIRS:
+            return
+        candidates.setdefault(rel, directory)
+
+    for glob in _workspace_globs(root, root_stack):
+        pattern = glob.rstrip("/")
+        if pattern.endswith("/*"):
+            base = root / pattern[:-2]
+            if base.is_dir():
+                for child in sorted(base.iterdir()):
+                    if child.is_dir():
+                        consider(child)
+        elif "*" not in pattern:
+            consider(root / pattern)
+    for container in ("packages", "apps", "services", "libs"):
+        base = root / container
+        if base.is_dir():
+            for child in sorted(base.iterdir()):
+                if child.is_dir():
+                    consider(child)
+    packages = []
+    for rel in sorted(candidates):
+        stack = _detect_stack_at(candidates[rel], rel, root)
+        if stack is not None:
+            stack.pop("workspace_globs", None)
+            packages.append(stack)
+    return packages
+
+
+def _apply_stack_override(stack, override):
+    """Correct a detection from config (issue #94), or build one."""
+    if not isinstance(override, dict) or not override:
+        return stack
+    if stack is None:
+        stack = {"label": "Existing project", "language": None,
+                 "framework": None, "version": None, "stack": [],
+                 "name": None, "package_manager": None, "markers": [],
+                 "commands": {}, "path": ".", "packages": [],
+                 "monorepo": False}
+    for key in ("label", "language", "framework", "package_manager"):
+        if isinstance(override.get(key), str) and override[key].strip():
+            stack[key] = override[key].strip()
+    for key in ("build", "test", "dev", "lint"):
+        value = override.get(key + "_command")
+        if isinstance(value, str) and value.strip():
+            stack.setdefault("commands", {})[key] = value.strip()
+    stack["source"] = "config"
+    stack["corrected"] = True
+    return stack
+
+
+def detect_project_stack(root, override=None):
+    """Detect the existing project's stack from its marker files.
+
+    ``override`` is the ``project_stack`` config value: False turns
+    detection off, a dict corrects the result (see
+    PROJECT_STACK_OVERRIDE_KEYS). Returns the stack dict described at
+    the top of this section, or None for a greenfield directory.
+    """
+    if override is False:
+        return None
+    root = Path(root)
+    stack = _detect_stack_at(root, ".", root)
+    packages = _detect_subpackages(root, stack)
+    monorepo_declared = bool(_workspace_globs(root, stack)) or any(
+        (root / name).is_file()
+        for name in ("pnpm-workspace.yaml", "turbo.json", "nx.json",
+                     "lerna.json"))
+    if stack is None and packages and monorepo_declared:
+        stack = {"label": "Monorepo", "language": None,
+                 "framework": "Monorepo", "version": None,
+                 "stack": ["Monorepo"], "name": None,
+                 "package_manager": ("pnpm" if (root / "pnpm-workspace.yaml").is_file()
+                                     else None),
+                 "markers": [name for name in
+                             ("pnpm-workspace.yaml", "turbo.json",
+                              "nx.json", "lerna.json")
+                             if (root / name).is_file()],
+                 "commands": {}, "path": "."}
+    if stack is None:
+        return _apply_stack_override(None, override)
+    stack.pop("workspace_globs", None)
+    stack["packages"] = packages
+    stack["monorepo"] = bool(packages) and (
+        monorepo_declared or stack.get("framework") == "Monorepo")
+    stack.setdefault("source", "markers")
+    return _apply_stack_override(stack, override)
+
+
+def format_project_stack_line(stack):
+    """The one line shown to the user once per session (issue #94)."""
+    if not stack:
+        return None
+    commands = stack.get("commands") or {}
+    line = "Detected: %s" % stack.get("label", "existing project")
+    using = commands.get("build") or commands.get("test") \
+        or commands.get("dev")
+    if using:
+        line += " — using %s" % using
+    else:
+        line += (" — extending the existing project; no build/test "
+                 "command declared in its markers")
+    packages = stack.get("packages") or []
+    if packages:
+        line += "; packages: %s" % ", ".join(
+            "%s (%s)" % (pkg.get("path"), pkg.get("label"))
+            for pkg in packages)
+    return line
+
+
+def ensure_project_stack(ctx):
+    """The session's detected stack, detected once and cached (#94)."""
+    if not getattr(ctx, "_project_stack_detected", False):
+        ctx.project_stack = detect_project_stack(
+            ctx.root, getattr(ctx, "project_stack_override", None))
+        ctx._project_stack_detected = True
+    return getattr(ctx, "project_stack", None)
+
+
+def announce_project_stack(ctx, print_fn=None):
+    """Show the detected stack to the user once per session (#94).
+
+    Returns the line shown, or None when there is no existing stack
+    or it was already announced.
+    """
+    stack = ensure_project_stack(ctx)
+    if not stack or getattr(ctx, "_project_stack_announced", False):
+        return None
+    ctx._project_stack_announced = True
+    line = format_project_stack_line(stack)
+    (print_fn or ctx.print_fn)(line)
+    return line
+
+
+def _project_stack_prompt(stack):
+    """The system-prompt section that steers plan/build (#94)."""
+    if not stack:
+        return ""
+    commands = stack.get("commands") or {}
+    lines = ["",
+             "Existing project detected: %s (markers: %s). This "
+             "directory already contains a project — extend it in "
+             "place, matching its stack and conventions. Do not "
+             "scaffold a greenfield template over or beside it unless "
+             "the user explicitly asks for a separate new app."
+             % (stack.get("label"),
+                ", ".join(stack.get("markers") or []) or "config")]
+    if stack.get("also_detected"):
+        lines.append("Also detected at the root: %s."
+                     % ", ".join(stack["also_detected"]))
+    if commands:
+        lines.append("Use the project's real commands, not template "
+                     "defaults: %s." % "; ".join(
+                         "%s `%s`" % (name, commands[name])
+                         for name in ("build", "test", "dev", "lint")
+                         if name in commands))
+    else:
+        lines.append("No build/test command is declared in its "
+                     "markers — inspect the project for how it builds "
+                     "and tests instead of assuming a template default.")
+    packages = stack.get("packages") or []
+    if packages:
+        lines.append("Monorepo packages: %s. Work in the package the "
+                     "task belongs to and use that package's commands."
+                     % "; ".join(
+                         "%s (%s%s)" % (
+                             pkg.get("path"), pkg.get("label"),
+                             ", test `%s`" % pkg["commands"]["test"]
+                             if (pkg.get("commands") or {}).get("test")
+                             else "")
+                         for pkg in packages))
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
 # Scaffold templates — the one-prompt app builder's starting points.
 # {{NAME}} / {{NAME_SLUG}} are replaced with the project name. Deliberately
 # minimal but complete: every template runs as-is after its install step.
@@ -2477,7 +3023,8 @@ def _slugify(name):
     return slug or "app"
 
 
-def tool_scaffold_project(ctx, template, name, directory=None):
+def tool_scaffold_project(ctx, template, name, directory=None,
+                          force=False):
     if template not in TEMPLATES:
         raise ToolError("unknown template %r — available: %s"
                         % (template, ", ".join(sorted(TEMPLATES))))
@@ -2487,6 +3034,23 @@ def tool_scaffold_project(ctx, template, name, directory=None):
     if target.exists() and any(target.iterdir()):
         raise ToolError("target directory %s exists and is not empty — refusing to overwrite"
                         % target.relative_to(ctx.root))
+    # Existing-project mode (issue #94): when the root already holds
+    # a project, extend it — refuse to scaffold a greenfield template
+    # beside it unless the caller explicitly forces a separate app.
+    stack = ensure_project_stack(ctx)
+    if stack and not force:
+        commands = stack.get("commands") or {}
+        real = "; ".join("%s `%s`" % (key, commands[key])
+                         for key in ("build", "test", "dev", "lint")
+                         if key in commands)
+        raise ToolError(
+            "existing project detected in %s: %s (markers: %s) — "
+            "extend it in place%s instead of scaffolding a new "
+            "template beside it. Pass force=true only if the user "
+            "explicitly asked for a separate new app."
+            % (ctx.root, stack.get("label"),
+               ", ".join(stack.get("markers") or []) or "config",
+               (" using its real commands (%s)" % real) if real else ""))
     files = TEMPLATES[template](name)
     written = []
     for rel, content in sorted(files.items()):
@@ -3893,7 +4457,15 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     # must not re-resolve the parent's small_model (issue
                     # #12): a grandchild is impossible (depth cap), but
                     # compaction inside the child uses this same provider.
-                    small_model=None)
+                    small_model=None,
+                    # Issue #94: the child extends the same existing
+                    # project; it inherits the detected stack instead
+                    # of re-detecting (or re-announcing) it.
+                    project_stack=ensure_project_stack(ctx),
+                    project_stack_override=getattr(
+                        ctx, "project_stack_override", None))
+    child._project_stack_detected = True
+    child._project_stack_announced = True
     # A named agent (issue #58) is the child's identity: its tool
     # restrictions are enforced by run_tool on this context. An ad-hoc
     # child keeps agent None and is unrestricted.
@@ -7810,7 +8382,7 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold"}
+               "token_budget_warn_threshold", "project_stack"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -8257,7 +8829,8 @@ def _strip_message_images(messages):
 
 def save_session(name, messages, root=None, checkpoints=None,
                  file_checkpoints=None, todos=None, provider=None,
-                 model=None, usage=None, cost_usd=None):
+                 model=None, usage=None, cost_usd=None,
+                 project_stack=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
     # provider/model/usage (issue #55) are recorded so a transcript
@@ -8292,7 +8865,11 @@ def save_session(name, messages, root=None, checkpoints=None,
                "checkpoints": _redact_value(saved_checkpoints),
                "file_checkpoints": _serialize_file_checkpoints(
                    file_checkpoints),
-               "todos": copy.deepcopy(todos or [])}
+               "todos": copy.deepcopy(todos or []),
+               # Issue #94: the detected existing-project stack is
+               # part of session state, so a resumed session (and a
+               # transcript export) shows what it was extending.
+               "project_stack": copy.deepcopy(project_stack)}
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
     return path
 
@@ -8304,7 +8881,8 @@ def _session_save_kwargs(ctx, provider=None):
             "model": getattr(provider, "model", None),
             "usage": {"input": getattr(ctx, "usage_input", 0),
                       "output": getattr(ctx, "usage_output", 0)},
-            "cost_usd": round(getattr(ctx, "session_cost_usd", 0.0), 4)}
+            "cost_usd": round(getattr(ctx, "session_cost_usd", 0.0), 4),
+            "project_stack": copy.deepcopy(ensure_project_stack(ctx))}
 
 
 def load_session_data(name):
@@ -8358,6 +8936,14 @@ def restore_session_checkpoints(ctx, data):
             status = "pending"
         todos.append({"text": str(item["text"]), "status": status})
     ctx.todos = todos
+    # Issue #94: restore the recorded stack when fresh detection in
+    # this root found none (markers moved/removed since the save);
+    # a current detection always wins over the recorded one.
+    recorded_stack = data.get("project_stack")
+    if isinstance(recorded_stack, dict) \
+            and getattr(ctx, "project_stack", None) is None:
+        ctx.project_stack = copy.deepcopy(recorded_stack)
+        ctx._project_stack_detected = True
 
 
 def list_saved_sessions():
@@ -9478,6 +10064,28 @@ def validate_config_data(data, path=".nexvora.json"):
                 or not 0 < value < 1):
             error("token_budget_warn_threshold",
                   "a number greater than 0 and less than 1", value)
+    if "project_stack" in data:
+        # Existing-project detection correction (issue #94): false
+        # disables detection, an object overrides detected fields.
+        value = data["project_stack"]
+        if value is not False:
+            if not isinstance(value, dict):
+                error("project_stack",
+                      "false or an object correcting the detected "
+                      "stack", value)
+            else:
+                unknown_stack = sorted(
+                    set(value) - PROJECT_STACK_OVERRIDE_KEYS)
+                if unknown_stack:
+                    warnings.append(
+                        "%s: project_stack: unknown key(s): %s"
+                        % (path, ", ".join(unknown_stack)))
+                for key, item in value.items():
+                    if key in PROJECT_STACK_OVERRIDE_KEYS and (
+                            not isinstance(item, str)
+                            or not item.strip()):
+                        error("project_stack." + key,
+                              "a non-empty string", item)
     if "auto_yes" in data and not isinstance(data["auto_yes"], bool):
         error("auto_yes", "a boolean", data["auto_yes"])
     if ("require_prior_read" in data
@@ -10003,7 +10611,10 @@ def build_system_prompt(ctx):
        root, nearer directories later.
     3. Skills catalogue.
     4. Sub-agents catalogue (issue #58).
-    5. The --append-system-prompt text, when given — always after the
+    5. The detected existing-project stack (issue #94), when the
+       root's marker files declare one: extend it with its real
+       build/test commands instead of scaffolding greenfield.
+    6. The --append-system-prompt text, when given — always after the
        memory file, so appended instructions can build on it.
 
     Built once at startup and rebuilt by /clear, so a cleared
@@ -10018,6 +10629,7 @@ def build_system_prompt(ctx):
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
     system += skills_catalogue(getattr(ctx, "skills", {}) or {})
     system += agents_catalogue(getattr(ctx, "agents", {}) or {})
+    system += _project_stack_prompt(ensure_project_stack(ctx))
     append = getattr(ctx, "append_system_prompt", None)
     if append:
         system += "\n\nAdditional instructions:\n%s" % append
@@ -11072,6 +11684,9 @@ def execute_detached_run(ctx, provider, record):
     messages = []
     try:
         cfg = load_config(ctx.root)
+        ctx.project_stack_override = cfg.get("project_stack")
+        ctx._project_stack_detected = False
+        announce_project_stack(ctx, print_fn=print)
         ctx.skills = load_skills(ctx.root)
         load_commands(ctx.root)
         system = build_system_prompt(ctx)
@@ -11470,6 +12085,9 @@ def main(argv=None):
                   # model does that work too.
                   small_model=(ns.small_model or _small_model_env()
                                or cfg.get("small_model")),
+                  # Existing-project detection (issue #94), corrected
+                  # or disabled by the project_stack config key.
+                  project_stack_override=cfg.get("project_stack"),
                   # ask_user (issue #21) may prompt only in the REPL:
                   # a one-shot prompt, --review, --automate,
                   # --run-automations and --rewind are headless, so
@@ -11590,6 +12208,12 @@ def main(argv=None):
              ", PLAN MODE" if ctx.plan_mode else "",
              ", NO-NETWORK" if ctx.no_network else ""),
           file=sys.stderr if machine_mode else sys.stdout)
+    # Existing-project mode (issue #94): show the detected stack to
+    # the user once, before any turn runs. In machine mode it goes to
+    # stderr with the banner, keeping stdout machine-readable.
+    announce_project_stack(
+        ctx, print_fn=(lambda msg: print(msg, file=sys.stderr))
+        if machine_mode else print)
     # Lifecycle hook (issue #71): the session has started. A failing
     # hook warns once and never blocks startup.
     run_lifecycle_hook(ctx, "SessionStart", {"cwd": str(ctx.root)})

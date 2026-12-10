@@ -142,6 +142,7 @@ file with `nexvora config validate`.
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
 | `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number; remote servers use `url`, `transport`, `headers` and an optional `oauth` block — see `nexvora mcp login`) | `{}` | MCP servers to connect to at startup. |
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
+| `project_stack` | `false` or object | auto-detected | Existing-project detection: the stack is identified from marker files (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`, framework configs, monorepo workspaces), shown once at startup (`Detected: Next.js 15 + Tailwind — using npm run build`), recorded in session state, and the agent extends the project with its real build/test commands instead of scaffolding a template. An object corrects the detection (`label`, `language`, `framework`, `package_manager`, `build_command`, `test_command`, `dev_command`, `lint_command`); `false` disables detection. |
 
 ## Environment variables
 

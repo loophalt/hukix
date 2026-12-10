@@ -2478,6 +2478,190 @@ class TestInitCommand(unittest.TestCase):
         self.assertNotIn("cargo", draft)
 
 
+class TestExistingProjectDetection(unittest.TestCase):
+    # Issue #94: an existing project's stack is detected from its
+    # marker files, recorded in session state, shown to the user
+    # once, and used by the plan/build pipeline (real build/test
+    # commands, extend in place) instead of greenfield scaffolding.
+    # Detection is correctable via the project_stack config key.
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _nextjs_fixture(self):
+        self._write("package.json", json.dumps({
+            "name": "shop-front",
+            "scripts": {"build": "next build", "test": "vitest run",
+                        "dev": "next dev"},
+            "dependencies": {"next": "^15.0.0", "react": "^19.0.0"},
+            "devDependencies": {"tailwindcss": "^4.0.0",
+                                "typescript": "^5.0.0"}}))
+        self._write("next.config.mjs", "export default {}\n")
+        self._write("tailwind.config.js", "export default {}\n")
+        self._write("tsconfig.json", "{}\n")
+
+    def test_detects_nextjs_tailwind_with_real_commands(self):
+        self._nextjs_fixture()
+        stack = la.detect_project_stack(self.root)
+        self.assertEqual(stack["label"], "Next.js 15 + Tailwind")
+        self.assertEqual(stack["framework"], "Next.js")
+        self.assertEqual(stack["language"], "TypeScript")
+        self.assertEqual(stack["commands"]["build"], "npm run build")
+        self.assertEqual(stack["commands"]["test"], "npm test")
+        self.assertIn("package.json", stack["markers"])
+        self.assertIn("next.config.mjs", stack["markers"])
+        self.assertEqual(
+            la.format_project_stack_line(stack),
+            "Detected: Next.js 15 + Tailwind — using npm run build")
+
+    def test_detects_python_fastapi_from_pyproject(self):
+        self._write("pyproject.toml",
+                    "[build-system]\nrequires = [\"setuptools\"]\n"
+                    "[project]\nname = \"api\"\n"
+                    "requires-python = \">=3.11\"\n"
+                    "dependencies = [\"fastapi>=0.110\", \"uvicorn\"]\n"
+                    "[tool.pytest.ini_options]\n")
+        self._write("uv.lock", "")
+        stack = la.detect_project_stack(self.root)
+        self.assertEqual(stack["label"], "FastAPI (Python 3.11)")
+        self.assertEqual(stack["commands"]["test"], "uv run pytest")
+        self.assertEqual(stack["commands"]["build"], "python3 -m build")
+        self.assertEqual(stack["package_manager"], "uv")
+
+    def test_detects_go_from_go_mod(self):
+        self._write("go.mod",
+                    "module example.com/svc\n\ngo 1.22\n\n"
+                    "require github.com/gin-gonic/gin v1.10.0\n")
+        stack = la.detect_project_stack(self.root)
+        self.assertEqual(stack["label"], "Go 1.22 + Gin")
+        self.assertEqual(stack["commands"],
+                         {"build": "go build ./...",
+                          "test": "go test ./..."})
+        self.assertEqual(stack["name"], "example.com/svc")
+
+    def test_detects_monorepo_subpackages(self):
+        self._write("package.json", json.dumps({
+            "name": "mono", "private": True,
+            "workspaces": ["apps/*", "packages/*"],
+            "scripts": {"build": "turbo build", "test": "turbo test"}}))
+        self._write("apps/web/package.json", json.dumps({
+            "name": "web",
+            "scripts": {"build": "next build", "test": "vitest"},
+            "dependencies": {"next": "15.1.0"}}))
+        self._write("packages/ui/package.json", json.dumps({
+            "name": "ui", "scripts": {"test": "vitest run"},
+            "dependencies": {"react": "^18.0.0"}}))
+        self._write("packages/api/pyproject.toml",
+                    "[project]\nname = \"api\"\n"
+                    "dependencies = [\"flask>=3.0\"]\n")
+        stack = la.detect_project_stack(self.root)
+        self.assertTrue(stack["monorepo"])
+        self.assertEqual(stack["label"], "Monorepo (npm workspaces)")
+        self.assertEqual(stack["commands"]["build"], "npm run build")
+        by_path = {pkg["path"]: pkg for pkg in stack["packages"]}
+        self.assertEqual(by_path["apps/web"]["label"], "Next.js 15")
+        self.assertEqual(by_path["apps/web"]["commands"]["build"],
+                         "npm run build")
+        self.assertEqual(by_path["packages/ui"]["label"], "React 18")
+        self.assertEqual(by_path["packages/api"]["label"],
+                         "Flask (Python)")
+        self.assertIn("apps/web (Next.js 15)",
+                      la.format_project_stack_line(stack))
+
+    def test_greenfield_detects_nothing_and_never_announces(self):
+        self.assertIsNone(la.detect_project_stack(self.root))
+        self.assertIsNone(la.announce_project_stack(self.ctx))
+        self.assertEqual(self.printed, [])
+        # Greenfield scaffolding still works exactly as before.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "html", "name": "My Bakery"})
+        self.assertIn("Scaffolded", out)
+
+    def test_announced_once_and_recorded_in_session_state(self):
+        self._nextjs_fixture()
+        line = la.announce_project_stack(self.ctx)
+        self.assertEqual(
+            line, "Detected: Next.js 15 + Tailwind — using npm run build")
+        self.assertIsNone(la.announce_project_stack(self.ctx))
+        self.assertEqual(self.printed, [line])
+        self.assertEqual(self.ctx.project_stack["label"],
+                         "Next.js 15 + Tailwind")
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"HOME": home}):
+                la.save_session(
+                    "stack", [{"role": "user", "content": "hi"}],
+                    root=self.root,
+                    **la._session_save_kwargs(self.ctx))
+                data = la.load_session_data("stack")
+        self.assertEqual(data["project_stack"]["label"],
+                         "Next.js 15 + Tailwind")
+        self.assertEqual(data["project_stack"]["commands"]["build"],
+                         "npm run build")
+        # A resumed context with no fresh detection restores it.
+        with tempfile.TemporaryDirectory() as empty:
+            ctx = la.Context(empty, print_fn=lambda *a: None)
+            la.restore_session_checkpoints(ctx, data)
+            self.assertEqual(ctx.project_stack["label"],
+                             "Next.js 15 + Tailwind")
+
+    def test_pipeline_extends_existing_instead_of_scaffolding(self):
+        self._nextjs_fixture()
+        prompt = la.build_system_prompt(self.ctx)
+        self.assertIn("Existing project detected: Next.js 15 + Tailwind",
+                      prompt)
+        self.assertIn("build `npm run build`", prompt)
+        self.assertIn("test `npm test`", prompt)
+        self.assertIn("extend it in place", prompt)
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "nextjs", "name": "Other App"})
+        self.assertIn("existing project detected", out)
+        self.assertIn("npm run build", out)
+        self.assertFalse((self.root / "other-app").exists())
+        # force=true is the explicit separate-new-app escape hatch.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "html", "name": "Other App",
+                           "force": True})
+        self.assertIn("Scaffolded", out)
+        self.assertTrue((self.root / "other-app" / "index.html").is_file())
+
+    def test_config_corrects_or_disables_detection(self):
+        self._nextjs_fixture()
+        stack = la.detect_project_stack(self.root, {
+            "label": "Next.js 15 + Tailwind (custom)",
+            "build_command": "make build",
+            "test_command": "make test"})
+        self.assertEqual(stack["label"],
+                         "Next.js 15 + Tailwind (custom)")
+        self.assertEqual(stack["commands"]["build"], "make build")
+        self.assertEqual(stack["commands"]["test"], "make test")
+        self.assertEqual(stack["source"], "config")
+        self.assertIsNone(la.detect_project_stack(self.root, False))
+        _w, errors = la.validate_config_data(
+            {"project_stack": {"build_command": "make build"}})
+        self.assertEqual(errors, [])
+        _w, errors = la.validate_config_data({"project_stack": False})
+        self.assertEqual(errors, [])
+        _w, errors = la.validate_config_data(
+            {"project_stack": {"build_command": 3}})
+        self.assertTrue(any("project_stack.build_command" in e
+                            for e in errors))
+        _w, errors = la.validate_config_data({"project_stack": "next"})
+        self.assertTrue(any("project_stack" in e for e in errors))
+
+
 class TestSessionExport(unittest.TestCase):
     # Issue #55: saved sessions render to clean Markdown — header,
     # turns, tool calls/results, truncation notes, secrets redacted.
