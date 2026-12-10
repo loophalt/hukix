@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Nested sub-agents with a configurable depth limit (fixes #59).
+  `spawn_agent` / `spawn_agents` are no longer single-level: a
+  sub-agent may spawn its own sub-agents up to `max_sub_agent_depth`
+  levels below the main agent (default 2, so main -> child ->
+  grandchild is a three-level delegation; `--max-sub-agent-depth` or
+  the `max_sub_agent_depth` config key, 1 = old single level, 0 = no
+  spawning). Depth is shown in every sub-agent log line
+  (`[sub-agent depth=1/2]`, with starting/finished lines), and
+  accounting is hierarchical: steps, token usage and estimated spend
+  fold back level by level, so a parent's turn totals, `--max-steps`
+  budget and session token/spending caps all include descendants.
+  Hitting the cap returns a clear depth-cap error to the parent
+  instead of recursing, which is also the cycle prevention. A named
+  agent's tool restrictions are merged into its descendants, so a
+  read-only agent cannot write through an unrestricted grandchild.
+  6 new selftests, including a three-level scripted delegation
+  verifying budget roll-up (615 total).
+
 - `view_image` tool: let the model inspect screenshots and image files (fixes #19). `view_image` loads a local image (png, jpg, gif, webp) inside the project root and sends it to the model in the provider's native image format — an Anthropic image block, an OpenAI `image_url` part, or Gemini `inlineData`. Providers without vision support (the scripted fake provider, and local presets whose default models are text-only) get a clear model-readable error instead of a failed turn. Images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the stated limit; `read_file` on an image now points at `view_image`. 18 new selftests (591 total).
 - Worktree-isolated sub-agents for safe parallel edits (fixes #62).
   `spawn_agent` and `spawn_agents` accept `isolation: "worktree"`,

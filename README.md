@@ -218,7 +218,7 @@ a `.vsix`; settings and the command list are in
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
 | `ask_user` | One structured clarifying question mid-turn: 2–4 options plus free text in the REPL, answered as the tool result (question and answer land in the transcript). In one-shot/headless mode it picks no option and reports no user available instead of hanging |
-| `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. Pass `agent` to run it as a named sub-agent definition (see below). Pass `isolation: worktree` to run the child in a temporary git worktree on a scratch branch, so parallel children editing the same file cannot corrupt each other; its changes come back as a patch (or are discarded with `on_complete: discard`) and the worktree is removed afterwards. For several at once, use `spawn_agents` |
+| `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. Sub-agents may nest up to `max_sub_agent_depth` levels below the main agent (default 2, `--max-sub-agent-depth`); depth shows in the logs and steps/tokens roll up to the parent. Pass `agent` to run it as a named sub-agent definition (see below). Pass `isolation: worktree` to run the child in a temporary git worktree on a scratch branch, so parallel children editing the same file cannot corrupt each other; its changes come back as a patch (or are discarded with `on_complete: discard`) and the worktree is removed afterwards. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others. Pass `isolation: worktree` to give each child its own temporary git worktree, as for `spawn_agent` |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
@@ -331,7 +331,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 609 tests, no network or API key —
+python3 -m unittest tests.selftest   # 615 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

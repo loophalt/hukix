@@ -83,11 +83,37 @@ disallowed tool — it just cannot *run* it.
   written, so check the spelling against the Tools table in the
   README (MCP tools use their full `mcp__...` name).
 - An allowed list that omits `spawn_agent` also means the child cannot
-  delegate further — and sub-agents cannot spawn sub-agents anyway
-  (depth cap), so leave it out unless you want the error to be
-  explicit.
+  delegate further. Include `spawn_agent` (and/or `spawn_agents`) in
+  `tools` when a definition is meant to nest.
 - A definition with no `description` still loads, but the main agent
   has nothing to match a task against, so it will rarely be picked.
+
+## Nesting and the depth cap
+
+Sub-agents may spawn their own sub-agents, up to a configurable depth
+cap. Depth counts sub-agent levels below the main agent (depth 0):
+with the default `max_sub_agent_depth` of 2, a sub-agent at depth 1
+may spawn a grandchild at depth 2 — a three-level delegation counting
+the main agent — and no deeper. Set the cap in `.nexvora.json`
+(`"max_sub_agent_depth": 3`) or with `--max-sub-agent-depth`; `1`
+restores single-level delegation and `0` disables spawning. Because
+every spawn strictly increases depth, the cap is also the cycle
+prevention: an agent that keeps delegating to itself hits the cap and
+`spawn_agent` returns a clear depth-cap error to its parent, which
+can then do the work itself.
+
+Depth is visible in the logs — every line a child prints is tagged
+`[sub-agent depth=1/2]`, `[sub-agent depth=2/2]`, and so on, with a
+starting/finished line per child. Accounting is hierarchical: a
+child's steps, token usage and estimated spend — including its own
+descendants', folded back level by level — count against the parent's
+totals, its `--max-steps` budget, and the session token/spending caps,
+so nesting cannot spend past a budget the parent could not.
+
+Nesting never widens tool restrictions: a named agent's allowed and
+disallowed tools are merged into every descendant's (intersected with
+the child's own definition when it has one), so a read-only agent
+cannot write through an unrestricted grandchild.
 
 ## Worktree isolation
 

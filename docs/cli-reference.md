@@ -53,7 +53,8 @@ interactive session.
 | `--resume` | session name | `last` when resuming | Resume a saved session by name. Mutually exclusive with `--continue`. |
 | `--continue` | — | off | Resume the most recent session for this project directory. Mutually exclusive with `--resume`. |
 | `--rewind` | optional checkpoint `ID` | — | List conversation checkpoints in the saved session (`--resume NAME` picks another, default `last`); with an `ID`, restore messages and files to that checkpoint, save the result as a new fork session, and exit. |
-| `--max-steps` | integer | `40` | Max model/tool steps per turn. Overrides the `max_steps` config key. |
+| `--max-steps` | integer | `40` | Max model/tool steps per turn, counting sub-agents spawned during the turn and their descendants. Overrides the `max_steps` config key. |
+| `--max-sub-agent-depth` | integer 0-10 | `2` | How deep sub-agents may nest below the main agent: `2` lets a sub-agent spawn its own sub-agent (a three-level delegation counting the main agent), `1` is the old single level, `0` disables spawning. At the cap, `spawn_agent` returns a clear depth-cap error to the parent instead of recursing. Overrides the `max_sub_agent_depth` config key. |
 | `--max-budget-usd` | number (USD) | none | Hard spending cap for the session: the run stops cleanly with outcome `budget_cap` (exit 3) when estimated spend reaches it. Overrides the `max_budget_usd` config key. |
 | `--session-token-budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens: the user is warned at the warn threshold (default 80%, shown in the per-turn tokens line) and the run stops cleanly with outcome `token_limit` (exit 3) when usage reaches the budget; the saved session stays resumable. Overrides the `session_token_budget` config key. |
 | `--token-budget-warn-threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of the session token budget at which to warn. Overrides the `token_budget_warn_threshold` config key. |
@@ -129,7 +130,8 @@ file with `nexvora config validate`.
 | `provider` | string, one of the `--provider` choices | auto-detected from the API keys present | Model provider for the project. The `--provider` flag overrides it. |
 | `model` | non-empty string | provider default | Model name for the project. The `--model` flag overrides it. |
 | `small_model` | non-empty string | the main model | Cheap model for compaction summaries and sub-agent turns. The `--small-model` flag overrides it. |
-| `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
+| `max_steps` | positive integer | `40` | Max model/tool steps per turn, counting sub-agents spawned during the turn and their descendants. The `--max-steps` flag overrides it. |
+| `max_sub_agent_depth` | integer 0-10 | `2` | How deep sub-agents may nest below the main agent (`1` = single level, `0` = no spawning). Depth is shown in sub-agent log lines, and steps/tokens/spend roll up from descendants into the parent's totals and budgets. The `--max-sub-agent-depth` flag overrides it. |
 | `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage. The `--max-budget-usd` flag overrides it. |
 | `session_token_budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens (restored on resume, so a resumed session keeps counting against it). The `--session-token-budget` flag overrides it. |
 | `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |

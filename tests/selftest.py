@@ -5644,10 +5644,14 @@ class TestSubAgents(unittest.TestCase):
         self.assertIn("SUB-AGENT", child_system)
 
     def test_depth_cap(self):
-        self.ctx.depth = 1
+        # Issue #59: the default cap is depth 2, so a depth-1
+        # sub-agent may spawn and a depth-2 one may not.
+        self.ctx.depth = 2
         self.ctx.provider = ScriptedProvider([])
         out = la.tool_spawn_agent(self.ctx, "anything")
-        self.assertIn("depth cap", out)
+        self.assertIn("depth cap reached", out)
+        self.assertIn("depth 2", out)
+        self.assertIn("max_sub_agent_depth is 2", out)
 
     def test_no_provider_is_clean_error(self):
         out = la.tool_spawn_agent(self.ctx, "anything")
@@ -5728,10 +5732,192 @@ class TestSubAgents(unittest.TestCase):
         self.ctx.provider = None
         out = la.run_tool(self.ctx, "spawn_agents", {"tasks": ["x"]})
         self.assertIn("no provider", out)
-        self.ctx.depth = 1
+        self.ctx.depth = 2
         self.ctx.provider = TaskKeyedProvider({})
         out = la.run_tool(self.ctx, "spawn_agents", {"tasks": ["x"]})
-        self.assertIn("depth cap", out)
+        self.assertIn("depth cap reached", out)
+
+
+class TestNestedSubAgents(unittest.TestCase):
+    # Issue #59: sub-agents may spawn their own sub-agents up to a
+    # configurable depth cap (default 2 levels below the main agent,
+    # so main -> child -> grandchild is a three-level delegation),
+    # with steps/tokens accounted hierarchically and a clear
+    # depth-cap error at the limit instead of unbounded recursion.
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_three_level_delegation_rolls_up_budgets(self):
+        # Script order is the call order: main spawns, child spawns,
+        # grandchild answers, child summarises, main wraps up.
+        provider = ScriptedProvider([
+            {"text": "", "usage": {"input": 10, "output": 5},
+             "tool_calls": [call("c1", "spawn_agent",
+                                 {"task": "child task"})]},
+            {"text": "", "usage": {"input": 20, "output": 5},
+             "tool_calls": [call("c2", "spawn_agent",
+                                 {"task": "grandchild task"})]},
+            {"text": "grandchild found 7 files.",
+             "usage": {"input": 30, "output": 5}, "tool_calls": []},
+            {"text": "child summary: grandchild found 7 files.",
+             "usage": {"input": 40, "output": 5}, "tool_calls": []},
+            {"text": "Done — 7 files.", "usage": {"input": 50, "output": 5},
+             "tool_calls": []},
+        ])
+        stats = {}
+        final = la.agent_turn(provider, self.ctx, [], "delegate deeply",
+                              stats=stats)
+        self.assertEqual(final, "Done — 7 files.")
+        self.assertEqual(provider.calls, 5)
+        # Parent totals include every descendant: 5 steps across the
+        # three levels, and all five calls' tokens.
+        self.assertEqual(final.steps, 5)
+        self.assertEqual(final.usage, {"input": 150, "output": 25,
+                                       "total": 175})
+        self.assertEqual(stats["steps"], 5)
+        self.assertEqual(stats["usage"], {"input": 150, "output": 25})
+        self.assertEqual(self.ctx.total_steps, 5)
+        self.assertEqual((self.ctx.usage_input, self.ctx.usage_output),
+                         (150, 25))
+        # Depth is visible in the logs at both nested levels.
+        log = "\n".join(self.printed)
+        self.assertIn("[sub-agent depth=1/2] starting: child task", log)
+        self.assertIn("[sub-agent depth=2/2] starting: grandchild task",
+                      log)
+        self.assertIn("depth=2/2] finished: 1 step(s), 35 token(s)", log)
+        self.assertIn("depth=1/2] finished: 3 step(s), 105 token(s)", log)
+
+    def test_depth_cap_error_returns_to_parent(self):
+        # The grandchild (depth 2, the default cap) tries to spawn
+        # once more: it gets a clear error as its tool result and
+        # reports it up instead of recursing — cycles end here.
+        class EchoingProvider(ScriptedProvider):
+            def chat(self, system, messages):
+                tool_msgs = [m["content"] for m in messages
+                             if m["role"] == "tool"]
+                if tool_msgs and "depth cap" in tool_msgs[-1] \
+                        and not getattr(self, "echoed", False):
+                    self.echoed = True
+                    self.calls += 1
+                    return {"text": "blocked: " + tool_msgs[-1],
+                            "tool_calls": []}
+                return super().chat(system, messages)
+
+        provider = EchoingProvider([
+            {"text": "", "tool_calls": [call("c1", "spawn_agent",
+                                             {"task": "child"})]},
+            {"text": "", "tool_calls": [call("c2", "spawn_agent",
+                                             {"task": "grandchild"})]},
+            {"text": "", "tool_calls": [call("c3", "spawn_agent",
+                                             {"task": "too deep"})]},
+            {"text": "child relaying the block.", "tool_calls": []},
+            {"text": "main done.", "tool_calls": []},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "delegate")
+        self.assertEqual(final, "main done.")
+        self.assertTrue(provider.echoed)
+        # main, child, grandchild, blocked spawn (no provider call
+        # for the refused child), grandchild echo, child, main.
+        self.assertEqual(provider.calls, 6)
+
+    def test_depth_cap_is_configurable(self):
+        self.ctx.provider = ScriptedProvider([])
+        # 1 restores the old single level; 0 disables spawning.
+        self.ctx.depth = 1
+        self.ctx.max_sub_agent_depth = 1
+        out = la.tool_spawn_agent(self.ctx, "anything")
+        self.assertIn("depth cap reached", out)
+        self.assertIn("max_sub_agent_depth is 1", out)
+        self.ctx.depth = 0
+        self.ctx.max_sub_agent_depth = 0
+        out = la.tool_spawn_agents(self.ctx, ["anything"])
+        self.assertIn("depth cap reached", out)
+        # Config validation: integers in range only.
+        _w, errors = la.validate_config_data({"max_sub_agent_depth": 3})
+        self.assertEqual(errors, [])
+        for bad in (-1, 99, "2", True, 1.5):
+            _w, errors = la.validate_config_data(
+                {"max_sub_agent_depth": bad})
+            self.assertTrue(any("max_sub_agent_depth" in e
+                                for e in errors), bad)
+        # The CLI flag parses and defaults to unset (config/default).
+        ns = la._build_main_parser().parse_args(
+            ["--max-sub-agent-depth", "3", "task"])
+        self.assertEqual(ns.max_sub_agent_depth, 3)
+        ns = la._build_main_parser().parse_args(["task"])
+        self.assertIsNone(ns.max_sub_agent_depth)
+        self.assertEqual(la.Context(self.root).max_sub_agent_depth, 2)
+
+    def test_spawn_agents_child_can_nest(self):
+        provider = TaskKeyedProvider({
+            "alpha": [
+                {"text": "", "tool_calls": [call(
+                    "c1", "spawn_agent", {"task": "beta task"})]},
+                {"text": "alpha done.", "tool_calls": []}],
+            "beta": [{"text": "beta done.", "tool_calls": []}],
+        })
+        self.ctx.provider = provider
+        out = la.run_tool(self.ctx, "spawn_agents",
+                          {"tasks": ["alpha task"]})
+        self.assertIn("alpha done.", out)
+        # alpha's two steps plus beta's one roll up to the session.
+        self.assertEqual(self.ctx.total_steps, 3)
+        self.assertIn("depth=2/2", "\n".join(self.printed))
+
+    def test_restricted_agent_cannot_escape_via_grandchild(self):
+        # A named agent allowed only spawn_agent + read_file spawns an
+        # ad-hoc grandchild that tries to write: the parent's
+        # restrictions are inherited, so the write is refused.
+        self.ctx.agents = {"limited": {
+            "name": "limited", "description": "delegates, never writes",
+            "body": "Delegate only.",
+            "allowed_tools": frozenset({"spawn_agent", "read_file"}),
+            "disallowed_tools": frozenset(), "model": None,
+            "source": "project", "invalid_tools": []}}
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call(
+                "c1", "spawn_agent",
+                {"task": "child", "agent": "limited"})]},
+            {"text": "", "tool_calls": [call(
+                "c2", "spawn_agent", {"task": "grandchild"})]},
+            {"text": "", "tool_calls": [call(
+                "c3", "write_file",
+                {"path": "escaped.txt", "content": "nope"})]},
+            {"text": "grandchild could not write.", "tool_calls": []},
+            {"text": "child done.", "tool_calls": []},
+            {"text": "main done.", "tool_calls": []},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "delegate")
+        self.assertEqual(final, "main done.")
+        self.assertFalse((self.root / "escaped.txt").exists())
+
+    def test_step_budget_counts_descendants(self):
+        # max_steps caps the hierarchical total: the child's two
+        # steps plus the parent's spawning step spend a budget of 3,
+        # so the parent stops with step_cap instead of calling again.
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call(
+                "c1", "spawn_agent",
+                {"task": "child", "max_steps": 5})]},
+            {"text": "", "tool_calls": [call(
+                "c2", "todo_write",
+                {"items": [{"text": "plan", "status": "done"}]})]},
+            {"text": "child done.", "tool_calls": []},
+            {"text": "main wrap-up that must not run.", "tool_calls": []},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "delegate",
+                              max_steps=3)
+        self.assertEqual(provider.calls, 3)
+        self.assertEqual(final.stop_reason, la.TURN_STEP_CAP)
+        self.assertEqual(final.steps, 3)
 
 
 class TestWorktreeIsolation(unittest.TestCase):
