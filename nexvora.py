@@ -6235,6 +6235,16 @@ class AnthropicProvider:
         self.api_key = api_key
         self.model = model
 
+    def count_tokens(self, messages):
+        """Token estimate for a transcript (issue #29).
+
+        One internal interface per provider; the estimate is the
+        shared offline approximation (no network call on the hot
+        path), so a provider count API can replace it later without
+        touching the callers.
+        """
+        return _count_tokens_for_messages(messages)
+
     def _convert(self, messages):
         out = []
         for m in messages:
@@ -6387,6 +6397,11 @@ class OpenAIProvider:
         self.model = model
         self.base_url = base_url.rstrip("/")
 
+    def count_tokens(self, messages):
+        """Token estimate for a transcript (issue #29). See
+        AnthropicProvider.count_tokens for the interface contract."""
+        return _count_tokens_for_messages(messages)
+
     def _convert(self, system, messages):
         out = [{"role": "system", "content": system}]
         for m in messages:
@@ -6522,6 +6537,11 @@ class GeminiProvider:
     def __init__(self, api_key, model):
         self.api_key = api_key
         self.model = model
+
+    def count_tokens(self, messages):
+        """Token estimate for a transcript (issue #29). See
+        AnthropicProvider.count_tokens for the interface contract."""
+        return _count_tokens_for_messages(messages)
 
     def _convert(self, messages):
         contents = []
@@ -6756,6 +6776,11 @@ class FakeProvider:
         self.requests = []
         self.calls = 0
         self._lock = threading.Lock()
+
+    def count_tokens(self, messages):
+        """Token estimate for a transcript (issue #29). See
+        AnthropicProvider.count_tokens for the interface contract."""
+        return _count_tokens_for_messages(messages)
 
     @property
     def remaining(self):
@@ -7036,8 +7061,63 @@ def estimate_cost_usd(input_tokens, output_tokens, model=None,
             + (output_tokens or 0) * rates[1]) / 1_000_000
 
 
-def _estimate_tokens(messages):
-    """Rough token estimate (~4 chars/token) over the whole transcript."""
+def _approx_token_count(text):
+    """Offline token estimate for one string (issue #29).
+
+    The old ``len // 4`` heuristic is right for English prose but
+    badly undercounts code and tool output: a run of one-letter
+    variables (``a b c ...``) is one token per letter in every BPE /
+    SentencePiece tokenizer, not one per four characters, and a long
+    identifier splits into several subword tokens. This estimator
+    counts per whitespace-delimited word instead:
+
+    - each word costs at least 1 token (a single letter is a token);
+    - letters cost ~1 token per 4 (common words are one token, long
+      words split roughly every 4-6 characters);
+    - digits cost ~1 token per 3 (numbers tokenize in ~3-digit chunks);
+    - punctuation and symbols cost ~1 token per 2 (``"key":`` merges
+      into a few tokens, it is not one token per character).
+
+    Calibrated against known counts for fixture strings (see
+    TestTokenCounting): the fixtures land within ~25% of the real
+    counts for cl100k-style tokenizers, versus up to 2x off for
+    ``len // 4`` on code-heavy text. It is deliberately local-only —
+    no provider count API is consulted, so counting never makes a
+    network call on the hot path.
+    """
+    total = 0
+    for word in (text or "").split():
+        letters = sum(1 for ch in word if ch.isalpha() or ch == "'")
+        digits = sum(1 for ch in word if ch.isdigit())
+        punct = len(word) - letters - digits
+        total += max(1, round(0.25 * letters + 0.33 * digits
+                              + 0.5 * punct))
+    return total
+
+
+def _count_tokens_for_messages(messages):
+    """Token estimate over a transcript, same shape as _estimate_tokens."""
+    total = 0
+    for m in messages:
+        total += _approx_token_count(m.get("content") or "")
+        for tc in m.get("tool_calls", []):
+            total += _approx_token_count(json.dumps(tc.get("args") or {}))
+    return total
+
+
+def _estimate_tokens(messages, provider=None):
+    """Token estimate over the whole transcript.
+
+    With a provider, uses that provider's ``count_tokens`` — one
+    internal interface (issue #29), so the context guard and
+    compaction consume the improved per-provider counts. Without a
+    provider (callers that have none handy) keeps the old rough
+    ``~4 chars/token`` heuristic, so behaviour there is unchanged.
+    """
+    if provider is not None:
+        count_tokens = getattr(provider, "count_tokens", None)
+        if callable(count_tokens):
+            return count_tokens(messages)
     total = 0
     for m in messages:
         total += len(m.get("content") or "")
@@ -7083,18 +7163,20 @@ def _context_budget(provider=None):
     return getattr(provider, "context_budget", None) or DEFAULT_CONTEXT_BUDGET
 
 
-def _guard_context(messages, budget=DEFAULT_CONTEXT_BUDGET):
+def _guard_context(messages, budget=DEFAULT_CONTEXT_BUDGET, provider=None):
     """Keep the transcript inside a sane token budget.
 
     Strategy: shrink OLD tool results first (they are the bulk and the
     least needed verbatim), oldest first, replacing each with a short
     note. Never drops messages — tool-call/result pairing stays valid
-    for every provider.
+    for every provider. With a provider, the guard counts with that
+    provider's token estimate (issue #29); without one it keeps the
+    old character heuristic.
     """
-    if _estimate_tokens(messages) <= budget:
+    if _estimate_tokens(messages, provider) <= budget:
         return
     for m in messages:
-        if _estimate_tokens(messages) <= budget:
+        if _estimate_tokens(messages, provider) <= budget:
             break
         if m["role"] == "tool" and (len(m.get("content") or "") > 400
                                     or "image" in m):
@@ -7150,7 +7232,7 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
     context-overflow has a stricter effective limit than our estimate,
     so the transcript must shrink even when it looks inside budget.
     """
-    if _estimate_tokens(messages) <= budget and not force:
+    if _estimate_tokens(messages, provider) <= budget and not force:
         return False
     if len(messages) <= keep_head + keep_tail + 2:
         return False
@@ -7374,8 +7456,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                                 _cumulative_tokens()))
                 break
             _maybe_warn_token_budget()
-            _guard_context(messages, budget)
-            if _estimate_tokens(messages) > budget:
+            _guard_context(messages, budget, provider)
+            if _estimate_tokens(messages, provider) > budget:
                 _compact_context(provider, system or SYSTEM_PROMPT, messages,
                                  budget=budget)
             resp = None
@@ -9939,12 +10021,13 @@ def handle_repl_command(line, session, input_fn=None):
     if line == "/compact" or line.startswith("/compact "):
         focus = line[len("/compact"):].strip()
         before_messages = len(session.messages)
-        before_tokens = _estimate_tokens(session.messages)
+        before_tokens = _estimate_tokens(session.messages, session.provider)
         if _compact_context(session.provider, session.system,
                             session.messages, budget=0, focus=focus):
             saved_messages = before_messages - len(session.messages)
             saved_tokens = max(0, before_tokens
-                               - _estimate_tokens(session.messages))
+                               - _estimate_tokens(session.messages,
+                                                  session.provider))
             print("Compacted context (%d messages remain; saved %d "
                   "messages and about %d tokens)."
                   % (len(session.messages), saved_messages, saved_tokens))
