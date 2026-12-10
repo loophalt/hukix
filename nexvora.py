@@ -8859,8 +8859,10 @@ def validate_config_data(data, path=".nexvora.json"):
     return warnings, errors
 
 
-def _read_config_file(root):
-    p = Path(root) / ".nexvora.json"
+def _read_config_path(path):
+    """Read and validate one config file; returns (path, data, warnings,
+    errors). A missing file is not an error — it contributes nothing."""
+    p = Path(path)
     if not p.is_file():
         return p, {}, [], []
     try:
@@ -8873,18 +8875,114 @@ def _read_config_file(root):
     return p, data if isinstance(data, dict) else {}, warnings, errors
 
 
-def load_config(root):
-    """Read and validate <root>/.nexvora.json if present.
+def _read_config_file(root):
+    """Read <root>/.nexvora.json (the project layer)."""
+    return _read_config_path(Path(root) / ".nexvora.json")
 
-    Unknown keys warn. Malformed values raise ToolError before any
-    provider or MCP startup can begin.
+
+# --------------------------------------------------------------------------
+# Config hierarchy (issue #84)
+#
+# Three layers, lowest precedence first:
+#   user          ~/.nexvora/config.json — personal defaults (provider,
+#                 model, ...) that apply to every project
+#   project       <root>/.nexvora.json — checked-in project settings
+#   project-local <root>/.nexvora.local.json — personal per-project
+#                 overrides; gitignored, never committed
+# Later layers override scalars; lists concatenate (duplicates removed,
+# first occurrence kept) and dicts merge key-wise. CLI flags override
+# all layers for that run (main() applies them after load_config).
+# --------------------------------------------------------------------------
+
+CONFIG_LAYER_NAMES = ("user", "project", "project-local")
+
+
+def _user_config_path():
+    """Personal defaults live in the config home (~/.nexvora)."""
+    return Path.home() / ".nexvora" / "config.json"
+
+
+def _config_layer_paths(root):
+    """(layer, path) pairs in precedence order, lowest first."""
+    return (("user", _user_config_path()),
+            ("project", Path(root) / ".nexvora.json"),
+            ("project-local", Path(root) / ".nexvora.local.json"))
+
+
+def _read_all_config_layers(root):
+    """Read every layer; returns (layers, warnings, errors).
+
+    layers is [(name, path, data)] in precedence order. Warnings and
+    errors name the file they came from. Nothing raises here — callers
+    decide what an error means (load_config raises, doctor reports,
+    `config validate` exits 2).
     """
-    _, data, warnings, errors = _read_config_file(root)
+    layers = []
+    warnings = []
+    errors = []
+    for name, path in _config_layer_paths(root):
+        _p, data, warns, errs = _read_config_path(path)
+        warnings.extend(warns)
+        errors.extend(errs)
+        layers.append((name, path, data))
+    return layers, warnings, errors
+
+
+def _merge_config_layers(layers):
+    """Merge [(name, data)] lowest precedence first.
+
+    Returns (config, sources): config holds only known keys; sources
+    maps each key to the layer it came from (comma-joined when a list
+    or dict was merged from several layers).
+    """
+    config = {}
+    sources = {}
+    for name, data in layers:
+        for key, value in data.items():
+            if key not in CONFIG_KEYS:
+                continue
+            if key in config and isinstance(config[key], list) \
+                    and isinstance(value, list):
+                merged = list(config[key])
+                for item in value:
+                    if item not in merged:
+                        merged.append(item)
+                config[key] = merged
+                if name not in sources[key].split(", "):
+                    sources[key] += ", " + name
+            elif key in config and isinstance(config[key], dict) \
+                    and isinstance(value, dict):
+                config[key] = {**config[key], **value}
+                if name not in sources[key].split(", "):
+                    sources[key] += ", " + name
+            else:
+                config[key] = value
+                sources[key] = name
+    return config, sources
+
+
+def load_config_with_sources(root):
+    """Read all three config layers and merge them (issue #84).
+
+    Returns (config, sources). Unknown keys warn; malformed values
+    raise ToolError before any provider or MCP startup can begin.
+    """
+    layers, warnings, errors = _read_all_config_layers(root)
     for warning in warnings:
         print("warning: %s" % warning, file=sys.stderr)
     if errors:
         raise ToolError("invalid config:\n" + "\n".join(errors))
-    return {k: v for k, v in data.items() if k in CONFIG_KEYS}
+    return _merge_config_layers([(name, data) for name, _p, data in layers])
+
+
+def load_config(root):
+    """Read the effective config for <root> (all three layers merged).
+
+    Unknown keys warn. Malformed values raise ToolError before any
+    provider or MCP startup can begin.
+    """
+    config, _sources = load_config_with_sources(root)
+    return config
 
 
 # --------------------------------------------------------------------------
@@ -8970,19 +9068,24 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
     connected here and shut down again (the `nexvora doctor` path).
     """
     checks = []
-    path, config, warnings, errors = _read_config_file(ctx.root)
+    layers, warnings, errors = _read_all_config_layers(ctx.root)
+    config, _sources = _merge_config_layers(
+        [(name, data) for name, _p, data in layers])
     if errors:
         checks.append({"name": "Config", "status": "fail",
                        "detail": "; ".join(errors),
-                       "fix": "fix .nexvora.json — `nexvora config validate` "
+                       "fix": "fix the config file — `nexvora config validate` "
                               "shows the same errors"})
     elif warnings:
         checks.append({"name": "Config", "status": "warn",
                        "detail": "; ".join(warnings),
-                       "fix": "remove the unknown keys from .nexvora.json"})
-    elif path.is_file():
+                       "fix": "remove the unknown keys — `nexvora config "
+                              "validate` shows which file"})
+    elif any(path.is_file() for _n, path, _d in layers):
+        found = ", ".join(str(path) for _n, path, _d in layers
+                          if path.is_file())
         checks.append({"name": "Config", "status": "pass",
-                       "detail": "valid (%s)" % path, "fix": None})
+                       "detail": "valid (%s)" % found, "fix": None})
     else:
         checks.append({"name": "Config", "status": "pass",
                        "detail": "no .nexvora.json — defaults are valid",
@@ -9618,18 +9721,43 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
 
 
 def validate_config(root):
-    """Validate .nexvora.json without starting a session."""
-    p, _, warnings, errors = _read_config_file(root)
+    """Validate every config layer without starting a session."""
+    layers, warnings, errors = _read_all_config_layers(root)
     for warning in warnings:
         print("warning: %s" % warning, file=sys.stderr)
     if errors:
         for error in errors:
             print("error: %s" % error, file=sys.stderr)
         return 2
-    if not p.is_file():
-        print("No config file found at %s; defaults are valid." % p)
+    found = [(name, path) for name, path, _data in layers if path.is_file()]
+    if not found:
+        print("No config file found; defaults are valid.")
     else:
-        print("Config is valid: %s" % p)
+        for name, path in found:
+            print("Config is valid: %s (%s layer)" % (path, name))
+    return 0
+
+
+def show_config(root):
+    """Print the effective config with each value's source layer."""
+    try:
+        config, sources = load_config_with_sources(root)
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    print("# Effective config for %s" % root)
+    print("# Precedence: user < project < project-local; CLI flags "
+          "override all layers for the run.")
+    for name, path in _config_layer_paths(root):
+        if path.is_file():
+            print("# %s: %s" % (name, path))
+        else:
+            print("# %s: (not found)" % name)
+    if not config:
+        print("(no config values set — defaults apply)")
+        return 0
+    for key in sorted(config):
+        print("%s: %s (%s)" % (key, json.dumps(config[key]), sources[key]))
     return 0
 
 
@@ -9668,10 +9796,21 @@ def _build_search_parser():
 def _build_validate_parser():
     validate_ap = argparse.ArgumentParser(
         prog="nexvora config validate",
-        description="Validate .nexvora.json without starting a session.")
+        description="Validate every config layer without starting a "
+                    "session.")
     validate_ap.add_argument("--cwd", default=".",
                              help="project root (default: current directory)")
     return validate_ap
+
+
+def _build_show_parser():
+    show_ap = argparse.ArgumentParser(
+        prog="nexvora config show",
+        description="Print the effective config with each value's source "
+                    "layer (user < project < project-local).")
+    show_ap.add_argument("--cwd", default=".",
+                         help="project root (default: current directory)")
+    return show_ap
 
 
 def _build_doctor_parser():
@@ -9915,7 +10054,7 @@ _nexvora_complete() {
             ;;
         config)
             if [[ $COMP_CWORD -eq 2 ]]; then
-                COMPREPLY=( $(compgen -W "validate" -- "$cur") )
+                COMPREPLY=( $(compgen -W "validate show" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -W "%(validate_flags)s" -- "$cur") )
             fi
@@ -9998,7 +10137,8 @@ _nexvora() {
         config)
             if (( CURRENT == 3 )); then
                 _describe -t commands 'config subcommand' \\
-                    'validate:validate .nexvora.json'
+                    'validate:validate every config layer' \\
+                    'show:show the effective config and its source layer'
                 return
             fi
             _arguments \\
@@ -10070,7 +10210,7 @@ def _fish_completions_script():
             "complete -c %s -f" % cmd,
             "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp run runs sessions' -a 'completions config doctor mcp run runs sessions'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
-            "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate show'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
             "complete -c %s -l provider -a '%s'" % (cmd, providers),
@@ -10531,6 +10671,9 @@ def main(argv=None):
     if args[:2] == ["config", "validate"]:
         validate_ns = _build_validate_parser().parse_args(args[2:])
         return validate_config(validate_ns.cwd)
+    if args[:2] == ["config", "show"]:
+        show_ns = _build_show_parser().parse_args(args[2:])
+        return show_config(show_ns.cwd)
     if args[:1] == ["mcp"]:
         mcp_ns = _build_mcp_parser().parse_args(args[1:])
         return run_mcp_auth_command(
