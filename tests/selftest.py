@@ -7802,7 +7802,7 @@ class TestConversationCheckpoints(unittest.TestCase):
         # still load, resuming with an empty plan instead of an error.
         la.save_session("old", [{"role": "user", "content": "hello"}],
                         root=self.root)
-        path = Path(self.tmp.name) / ".nexvora" / "sessions" / "old.json"
+        path = Path(self.tmp.name) / ".hukix" / "sessions" / "old.json"
         data = json.loads(path.read_text(encoding="utf-8"))
         del data["todos"]
         path.write_text(json.dumps(data), encoding="utf-8")
@@ -7830,7 +7830,7 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertTrue(any("--resume fork-" in line for line in out))
         self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
                          "v1")
-        forks = list((self.root / ".nexvora" / "sessions").glob("fork-*.json"))
+        forks = list((self.root / ".hukix" / "sessions").glob("fork-*.json"))
         self.assertEqual(len(forks), 1)
         fork_data = json.loads(forks[0].read_text(encoding="utf-8"))
         self.assertEqual(fork_data["messages"],
