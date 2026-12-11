@@ -230,6 +230,7 @@ a `.vsix`; settings and the command list are in
 | `remember` | Save one distilled project fact to auto-memory (`.nexvora/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
+| `build_index` / `semantic_search` | Semantic code search over a local embedding index (`.nexvora/semantic-index.json`): `build_index` chunks project files (respecting `.gitignore`) and embeds only files whose content hash changed; `semantic_search` returns ranked `file:start-end` chunks for a natural-language query. Embeddings come from `NEXVORA_EMBEDDING_BASE_URL` / `OPENAI_BASE_URL` (any OpenAI-compatible `/embeddings` endpoint, local included) or `OPENAI_API_KEY`; without an index or a provider the tools say so plainly |
 | `lsp` | Ask a Python language server (pyright or jedi-language-server, started lazily on first use and shut down with the session) for the definition or references of the symbol at a 1-based line/column, or a file's diagnostics; locations come back as file:line:column with the source line, capped at 100. Needs a server installed (`pip install pyright` or `pip install jedi-language-server`; override the command with `NEXVORA_LSP_PYTHON`) — without one it returns a clear error naming what to install |
 | `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
@@ -371,7 +372,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 713 tests, no network or API key —
+python3 -m unittest tests.selftest   # 717 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
