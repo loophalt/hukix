@@ -2048,6 +2048,47 @@ class TestV03Features(unittest.TestCase):
         finally:
             la.finish_background_tasks(self.ctx)
 
+
+    def test_vite_react_template_registered(self):
+        # Issue #278: vite-react is selectable in the tool schema and
+        # present in TEMPLATES.
+        spec = [t for t in la.all_tool_specs()
+                if t["name"] == "scaffold_project"][0]
+        enum = spec["input_schema"]["properties"]["template"]["enum"]
+        self.assertIn("vite-react", enum)
+        self.assertIn("vite-react", la.TEMPLATES)
+
+    def test_scaffold_vite_react(self):
+        # Issue #278: the full file set lands with name substitution,
+        # and package.json is valid JSON with the expected scripts.
+        out = la.run_tool(self.ctx, "scaffold_project",
+                          {"template": "vite-react", "name": "My App"})
+        self.assertIn("Scaffolded", out)
+        root = Path(self.tmp) / "my-app"
+        for rel in ("package.json", "vite.config.js", "index.html",
+                    "src/main.jsx", "src/App.jsx", "src/index.css",
+                    ".gitignore", "README.md"):
+            self.assertTrue((root / rel).is_file(), rel)
+        package = json.loads((root / "package.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(package["name"], "my-app")
+        self.assertEqual(package["scripts"]["dev"], "vite")
+        self.assertEqual(package["scripts"]["build"], "vite build")
+        self.assertEqual(package["scripts"]["preview"], "vite preview")
+        for dep in ("react", "react-dom"):
+            self.assertIn(dep, package["dependencies"])
+        for dep in ("vite", "@vitejs/plugin-react"):
+            self.assertIn(dep, package["devDependencies"])
+        index = (root / "index.html").read_text(encoding="utf-8")
+        self.assertIn("<title>My App</title>", index)
+        self.assertIn('src="/src/main.jsx"', index)
+        self.assertIn("My App", (root / "src" / "App.jsx").read_text(
+            encoding="utf-8"))
+        for page in root.rglob("*"):
+            if page.is_file():
+                self.assertNotIn("{{NAME", page.read_text(
+                    encoding="utf-8"), page)
+
     def test_binary_read_guard(self):
         p = Path(self.tmp) / "blob.bin"
         p.write_bytes(b"\x00\x01\x02binary")
