@@ -186,7 +186,11 @@ conflicts; the loaded set and order show in the startup banner, in
 session. A memory file can split instructions across focused files with
 an `@path` line (e.g. `@testing.md`), resolved relative to the memory
 file; import cycles are reported and missing files warn instead of
-crashing.
+crashing. In a prompt, `@path` attaches a file's contents inline
+(e.g. `@src/auth.py explain this`), so the model sees exactly what
+you pinned without spending a tool step on `read_file`; mentions
+that do not resolve to a file inside the project are left alone,
+and outside-root, binary or oversized files are refused with a note.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
@@ -372,7 +376,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 736 tests, no network or API key —
+python3 -m unittest tests.selftest   # 749 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
