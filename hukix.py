@@ -500,13 +500,14 @@ TOOL_SPECS = [
         "name": "scaffold_project",
         "description": ("Start a new website/app from a built-in template: 'html' (static site), "
                         "'portfolio', 'blog', 'dashboard', 'docs' (static, SEO-ready), "
-                        "'flask', 'fastapi', 'express', 'nextjs'. Writes a complete runnable "
+                        "'flask', 'fastapi', 'express', 'nextjs', 'vite-react' (Vite + React "
+                        "SPA). Writes a complete runnable "
                         "project skeleton into a new directory. Use this FIRST when the user asks "
                         "for a new website or app, then customise the files."),
         "input_schema": {
             "type": "object",
             "properties": {
-                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs"]},
+                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs", "vite-react"]},
                 "name": {"type": "string", "description": "Project name, e.g. 'Sunrise Bakery'"},
                 "directory": {"type": "string", "description": "Target directory (default: slug of the name)"},
             },
@@ -3103,6 +3104,78 @@ export default function RootLayout({ children }) {
     }
 
 
+def _t_vite_react(name):
+    return {
+        "package.json": """{
+  "name": "{{NAME_SLUG}}",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "vite", "build": "vite build", "preview": "vite preview" },
+  "dependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" },
+  "devDependencies": { "@vitejs/plugin-react": "^4.3.0", "vite": "^6.0.0" }
+}
+""",
+        "vite.config.js": """import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+// https://vite.dev/config/
+export default defineConfig({
+  plugins: [react()],
+});
+""",
+        "index.html": """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="{{NAME}} — a Vite + React single-page app scaffolded by Hukix.">
+<title>{{NAME}}</title>
+</head>
+<body>
+<div id="root"></div>
+<script type="module" src="/src/main.jsx"></script>
+</body>
+</html>
+""",
+        "src/main.jsx": """import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import App from "./App.jsx";
+import "./index.css";
+
+createRoot(document.getElementById("root")).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
+""",
+        "src/App.jsx": """export default function App() {
+  return (
+    <main>
+      <h1>{{NAME}}</h1>
+      <p>Your Vite + React app is running — edit <code>src/App.jsx</code> to make it yours.</p>
+    </main>
+  );
+}
+""",
+        "src/index.css": """body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  color: #1c2430;
+  background: #fbfaf7;
+}
+
+main {
+  max-width: 720px;
+  margin: 4rem auto;
+  padding: 0 1rem;
+}
+""",
+        ".gitignore": "node_modules/\ndist/\n",
+        "README.md": "# {{NAME}}\n\nVite + React single-page app scaffolded by Hukix.\n\n```bash\nnpm install\nnpm run dev\n```\n\nBuild for production with `npm run build` and preview the build with `npm run preview`.\n",
+    }
+
+
 def _seo_head(title, description, canonical="/", og_type="website", css="styles.css"):
     """Shared <head> for the static site templates (issue #93): the same
     SEO-ready conventions as _t_html — unique title/meta per page, Open
@@ -3424,6 +3497,7 @@ TEMPLATES = {
     "fastapi": _t_fastapi,
     "express": _t_express,
     "nextjs": _t_nextjs,
+    "vite-react": _t_vite_react,
 }
 
 
