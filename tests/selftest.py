@@ -12649,7 +12649,16 @@ class TestLspTool(unittest.TestCase):
 
     def test_validation_errors_never_start_a_server(self):
         (self.root / "notes.txt").write_text("hi\n", encoding="utf-8")
-        for args in ({"action": "hover", "path": "main.py"},
+        for args in ({"action": "bogus", "path": "main.py"},
+                     {"action": "hover", "path": "main.py"},
+                     {"action": "rename", "path": "main.py",
+                      "line": 3, "character": 7},
+                     {"action": "rename", "path": "main.py",
+                      "line": 3, "character": 7,
+                      "new_name": "not an identifier"},
+                     {"action": "rename", "path": "main.py",
+                      "line": 3, "character": 7,
+                      "new_name": "class"},
                      {"action": "definition", "path": "main.py"},
                      {"action": "definition", "path": "main.py",
                       "line": 0, "character": 1},
@@ -12674,6 +12683,70 @@ class TestLspTool(unittest.TestCase):
         self.assertLess(elapsed, 10)
         # The hung client is evicted, so the next call starts fresh.
         self.assertEqual(self.ctx.lsp_clients, {})
+
+    def test_hover_returns_server_text(self):
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "hover", "path": "main.py",
+            "line": 3, "character": 7})
+        self.assertIn("hover for main.py:3:7", result)
+        self.assertIn("def greet(name):", result)
+        self.assertIn("Fake hover for `greet`", result)
+
+    def test_rename_applies_across_files_and_undoes(self):
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "rename", "path": "main.py",
+            "line": 3, "character": 7, "new_name": "salute"})
+        self.assertIn("renamed to salute: 4 edit(s) in 2 file(s)",
+                      result)
+        self.assertIn("def salute(name):",
+                      (self.root / "helper.py").read_text(
+                          encoding="utf-8"))
+        main = (self.root / "main.py").read_text(encoding="utf-8")
+        self.assertIn("from helper import salute", main)
+        self.assertIn('print(salute("a"))', main)
+        self.assertNotIn("greet", main)
+        # One checkpoint per touched file: /undo twice restores both.
+        self.assertEqual(len(self.ctx.checkpoints), 2)
+        self.ctx.undo_last()
+        self.ctx.undo_last()
+        self.assertIn("def greet(name):",
+                      (self.root / "helper.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn('print(greet("a"))',
+                      (self.root / "main.py").read_text(
+                          encoding="utf-8"))
+
+    def test_rename_outside_root_refused_nothing_written(self):
+        with patch.dict(os.environ,
+                        {"FAKE_LSP_RENAME_OUTSIDE": "1"}):
+            result = la.run_tool(self.ctx, "lsp", {
+                "action": "rename", "path": "main.py",
+                "line": 3, "character": 7, "new_name": "salute"})
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("outside the project root", result)
+        self.assertIn("nothing was written", result)
+        self.assertIn("def greet(name):",
+                      (self.root / "helper.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn('print(greet("a"))',
+                      (self.root / "main.py").read_text(
+                          encoding="utf-8"))
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_rename_blocked_in_plan_mode_hover_still_works(self):
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "rename", "path": "main.py",
+            "line": 3, "character": 7, "new_name": "salute"})
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("rename", result)
+        self.assertIn("def greet(name):",
+                      (self.root / "helper.py").read_text(
+                          encoding="utf-8"))
+        hover = la.run_tool(self.ctx, "lsp", {
+            "action": "hover", "path": "main.py",
+            "line": 3, "character": 7})
+        self.assertIn("Fake hover for `greet`", hover)
 
     def test_lsp_is_read_only_and_works_in_plan_mode(self):
         self.assertIn("lsp", la.READ_ONLY_TOOLS)

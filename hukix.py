@@ -54,6 +54,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import keyword
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -407,22 +408,29 @@ TOOL_SPECS = [
         "name": "lsp",
         "description": ("Ask a Python language server (pyright or jedi-language-server, "
                         "started lazily on first use and shut down with the session) "
-                        "about a Python file: action 'definition' or 'references' "
-                        "for the symbol at path/line/character (1-based), or "
-                        "'diagnostics' for the errors and warnings the server "
-                        "reports for path. Returns file:line:column locations with "
-                        "the source line, or severity/message diagnostics, capped "
-                        "at 100. Needs a server installed (pip install pyright or "
+                        "about a Python file: action 'definition', 'references' "
+                        "or 'hover' (type/docstring text) for the symbol at "
+                        "path/line/character (1-based), 'diagnostics' for the "
+                        "errors and warnings the server reports for path, or "
+                        "'rename' with new_name to rename the symbol across the "
+                        "project (edits are checkpointed, so /undo reverts them; "
+                        "edits outside the project root are refused). Returns "
+                        "file:line:column locations with the source line, hover "
+                        "text, or severity/message diagnostics, capped at 100. "
+                        "Needs a server installed (pip install pyright or "
                         "pip install jedi-language-server; override the command "
                         "with HUKIX_LSP_PYTHON) — without one it returns a clear "
                         "error naming what to install instead of guessing. Prefer "
                         "this over grep for cross-file definitions and references."),
         "properties": {
-            "action": {"type": "string", "enum": ["definition", "references", "diagnostics"],
+            "action": {"type": "string",
+                       "enum": ["definition", "references", "diagnostics",
+                                "hover", "rename"],
                        "description": "What to ask the language server"},
             "path": {"type": "string", "description": "Python file relative to the project root"},
-            "line": {"type": "integer", "description": "1-based line of the symbol (definition/references)"},
-            "character": {"type": "integer", "description": "1-based column of the symbol (definition/references)"},
+            "line": {"type": "integer", "description": "1-based line of the symbol (definition/references/hover/rename)"},
+            "character": {"type": "integer", "description": "1-based column of the symbol (definition/references/hover/rename)"},
+            "new_name": {"type": "string", "description": "New identifier for the symbol (rename only)"},
         },
         "required": ["action", "path"],
     },
@@ -2415,8 +2423,8 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 
 
 # --------------------------------------------------------------------------
-# LSP tool (issue #20): definitions, references and diagnostics from a
-# Python language server (pyright or jedi-language-server) over stdio.
+# LSP tool (issues #20, #276): definitions, references, diagnostics,
+# hover and rename from a Python language server (pyright or jedi-language-server) over stdio.
 #
 # The server is a fallible external dependency, like an MCP server: it
 # is started lazily on the first lsp call for a project (cached on the
@@ -2434,6 +2442,7 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 LSP_REQUEST_TIMEOUT = 30     # seconds for initialize / definition / references
 LSP_DIAGNOSTICS_TIMEOUT = 10  # seconds to wait for publishDiagnostics
 LSP_MAX_RESULTS = 100        # locations / diagnostics per result
+LSP_HOVER_MAX_CHARS = 4000   # hover text cap, like other tool output
 LSP_INSTALL_HINT = ("install one with 'pip install pyright' or "
                     "'pip install jedi-language-server', or point "
                     "HUKIX_LSP_PYTHON at a language-server command")
@@ -2543,6 +2552,8 @@ class LspClient:
                     "publishDiagnostics": {"relatedInformation": False},
                     "definition": {"linkSupport": False},
                     "references": {},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "rename": {"prepareSupport": False},
                     "synchronization": {"didSave": False},
                 }},
                 "clientInfo": {"name": "hukix", "version": VERSION},
@@ -2700,14 +2711,16 @@ class LspClient:
             "version": version, "text": text}})
         return uri, True
 
-    def request_at(self, method, path, line, character):
-        """definition/references for a 1-based line/character."""
+    def request_at(self, method, path, line, character, extra=None):
+        """definition/references/hover/rename at a 1-based position."""
         uri, _fresh = self._ensure_open(path)
         params = {"textDocument": {"uri": uri},
                   "position": {"line": line - 1,
                                "character": character - 1}}
         if method == "textDocument/references":
             params["context"] = {"includeDeclaration": True}
+        if extra:
+            params.update(extra)
         return self._request(method, params,
                              label=method.rsplit("/", 1)[-1])
 
@@ -2897,10 +2910,206 @@ def _format_lsp_diagnostics(ctx, path, diagnostics):
     return "\n".join(lines)
 
 
-def tool_lsp(ctx, action, path, line=None, character=None):
-    if action not in ("definition", "references", "diagnostics"):
-        raise ToolError("lsp action must be 'definition', 'references' "
-                        "or 'diagnostics', not %r" % (action,))
+def _format_lsp_hover(ctx, result, path, line, character):
+    """Hover contents (MarkupContent, MarkedString, or a list of them)
+    as plain text, capped like other tool output."""
+    where = "%s:%d:%d" % (_lsp_display_path(ctx, path), line, character)
+    contents = (result or {}).get("contents") if isinstance(
+        result, dict) else None
+    parts = []
+
+    def collect(item):
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict):
+            value = item.get("value")
+            if isinstance(value, str) and value.strip():
+                language = item.get("language")
+                if language:
+                    parts.append("```%s\n%s\n```" % (language, value))
+                else:
+                    parts.append(value)
+        elif isinstance(item, list):
+            for sub in item:
+                collect(sub)
+
+    collect(contents)
+    text = "\n\n".join(part.strip() for part in parts if part.strip())
+    if not text:
+        return "no hover information at %s" % where
+    if len(text) > LSP_HOVER_MAX_CHARS:
+        text = (text[:LSP_HOVER_MAX_CHARS]
+                + "\n... [hover truncated %d chars]"
+                % (len(text) - LSP_HOVER_MAX_CHARS))
+    return "hover for %s:\n%s" % (where, text)
+
+
+def _lsp_position_offset(lines, starts, line, character):
+    """Byte-free character offset of an LSP position in `lines`.
+
+    LSP `character` counts UTF-16 code units, so a character outside
+    the BMP counts twice; convert instead of assuming Python indexes.
+    Raises ToolError for a position outside the file."""
+    if not isinstance(line, int) or isinstance(line, bool) \
+            or not isinstance(character, int) \
+            or isinstance(character, bool) or line < 0 or character < 0 \
+            or line >= len(lines):
+        raise ToolError("language server returned an invalid rename "
+                        "position (line %r, character %r) — nothing "
+                        "was written" % (line, character))
+    text = lines[line].rstrip("\r\n")
+    units = 0
+    for index, char in enumerate(text):
+        if units == character:
+            return starts[line] + index
+        units += 2 if ord(char) > 0xFFFF else 1
+        if units > character:
+            break
+    if units == character:
+        return starts[line] + len(text)
+    raise ToolError("language server returned a rename position past "
+                    "the end of line %d — nothing was written"
+                    % (line + 1))
+
+
+def _apply_lsp_workspace_edit(ctx, edit):
+    """Apply a rename WorkspaceEdit, checkpointing every touched file
+    so /undo reverts the rename. Every edit is validated — inside the
+    project root (symlinks resolved), existing UTF-8 file, sane
+    non-overlapping ranges — before anything is written, so a bad or
+    escaping edit refuses the whole rename with nothing written.
+    Returns (files_touched, edits_applied)."""
+    if not isinstance(edit, dict) or not edit:
+        return 0, 0
+    per_file = {}  # resolved Path -> [TextEdit, ...]
+
+    def add(uri, edits):
+        target = _lsp_path_from_uri(uri)
+        if target is None:
+            raise ToolError("language server returned a rename edit "
+                            "for a non-file URI %r — nothing was "
+                            "written" % (uri,))
+        resolved = target.resolve()
+        if not _within_root(ctx.root, resolved):
+            raise ToolError("refusing rename: the language server "
+                            "returned an edit outside the project "
+                            "root (%s) — nothing was written" % resolved)
+        if not isinstance(edits, list):
+            raise ToolError("language server returned malformed "
+                            "rename edits — nothing was written")
+        per_file.setdefault(resolved, []).extend(edits)
+
+    changes = edit.get("changes")
+    if changes is not None:
+        if not isinstance(changes, dict):
+            raise ToolError("language server returned a malformed "
+                            "WorkspaceEdit — nothing was written")
+        for uri, edits in changes.items():
+            add(uri, edits)
+    for change in edit.get("documentChanges") or []:
+        if not isinstance(change, dict) or "edits" not in change:
+            # CreateFile / RenameFile / DeleteFile resource operations
+            # are not applied: refuse rather than half-apply a rename.
+            raise ToolError("language server returned a rename with "
+                            "file create/rename/delete operations, "
+                            "which are not supported — nothing was "
+                            "written")
+        add((change.get("textDocument") or {}).get("uri"),
+            change.get("edits"))
+    if not per_file:
+        return 0, 0
+
+    planned = []  # (path, original_bytes, new_text, edit_count)
+    total = 0
+    for target in sorted(per_file, key=str):
+        if not target.is_file():
+            raise ToolError("refusing rename: %s does not exist — "
+                            "nothing was written"
+                            % _lsp_display_path(ctx, target))
+        raw = target.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ToolError("refusing rename: %s is not UTF-8 — "
+                            "nothing was written"
+                            % _lsp_display_path(ctx, target))
+        lines = text.splitlines(keepends=True) or [""]
+        starts = []
+        offset = 0
+        for line_text in lines:
+            starts.append(offset)
+            offset += len(line_text)
+        spans = []
+        for item in per_file[target]:
+            if not isinstance(item, dict) \
+                    or not isinstance(item.get("newText"), str):
+                raise ToolError("language server returned a "
+                                "malformed rename edit — nothing "
+                                "was written")
+            rng = item.get("range") or {}
+            start = rng.get("start") or {}
+            end = rng.get("end") or {}
+            begin = _lsp_position_offset(
+                lines, starts, start.get("line"), start.get("character"))
+            finish = _lsp_position_offset(
+                lines, starts, end.get("line"), end.get("character"))
+            if finish < begin:
+                raise ToolError("language server returned a rename "
+                                "edit with end before start — "
+                                "nothing was written")
+            spans.append((begin, finish, item["newText"]))
+        spans.sort()
+        for previous, current in zip(spans, spans[1:]):
+            if current[0] < previous[1]:
+                raise ToolError("language server returned overlapping "
+                                "rename edits for %s — nothing was "
+                                "written"
+                                % _lsp_display_path(ctx, target))
+        new_text = text
+        for begin, finish, replacement in reversed(spans):
+            new_text = new_text[:begin] + replacement + new_text[finish:]
+        planned.append((target, raw, new_text, len(spans)))
+        total += len(spans)
+
+    checkpoint_mark = len(ctx.checkpoints)
+    written = []
+    try:
+        for target, _raw, new_text, _count in planned:
+            ctx.checkpoint(target)
+            _atomic_write_text(target, new_text)
+            written.append(target)
+    except OSError as e:
+        # Roll back anything already written and drop the checkpoints
+        # recorded for this rename, so /undo is not left pointing at a
+        # rename that never completed.
+        originals = {str(t): raw for t, raw, _n, _c in planned}
+        for target in written:
+            try:
+                target.write_bytes(originals[str(target)])
+            except OSError:
+                pass
+        del ctx.checkpoints[checkpoint_mark:]
+        raise ToolError("rename failed while writing (%s) — files "
+                        "already written were restored" % e)
+    for target, _raw, new_text, _count in planned:
+        written_bytes = new_text.replace("\n", os.linesep).encode("utf-8")
+        ctx.note_read(target, ctx._file_stamp(
+            target, hashlib.sha256(written_bytes).hexdigest()))
+    return len(planned), total
+
+
+def tool_lsp(ctx, action, path, line=None, character=None,
+             new_name=None):
+    if action not in ("definition", "references", "diagnostics",
+                      "hover", "rename"):
+        raise ToolError("lsp action must be 'definition', 'references', "
+                        "'diagnostics', 'hover' or 'rename', not %r"
+                        % (action,))
+    if action == "rename" and (not isinstance(new_name, str)
+                               or not new_name.isidentifier()
+                               or keyword.iskeyword(new_name)):
+        raise ToolError("lsp rename needs new_name to be a valid "
+                        "Python identifier, not %r" % (new_name,))
     target = _resolve(ctx, path)
     if not target.is_file():
         raise ToolError("no such file: %s" % path)
@@ -2918,8 +3127,22 @@ def tool_lsp(ctx, action, path, line=None, character=None):
         if action == "diagnostics":
             return _format_lsp_diagnostics(
                 ctx, target, client.diagnostics(target))
+        extra = {"newName": new_name} if action == "rename" else None
         result = client.request_at("textDocument/" + action, target,
-                                   line, character)
+                                   line, character, extra=extra)
+        if action == "hover":
+            return _format_lsp_hover(ctx, result, target, line,
+                                     character)
+        if action == "rename":
+            files, edits = _apply_lsp_workspace_edit(ctx, result)
+            if not edits:
+                return ("no rename edits returned for %s:%d:%d — "
+                        "nothing was written"
+                        % (_lsp_display_path(ctx, target), line,
+                           character))
+            return ("renamed to %s: %d edit(s) in %d file(s) "
+                    "(checkpointed — /undo reverts)"
+                    % (new_name, edits, files))
         return _format_lsp_locations(ctx, result, action, target,
                                      line, character)
     except ToolError:
@@ -6255,6 +6478,17 @@ def run_tool(ctx, name, args):
         fn = TOOL_FUNCS.get(name)
         if fn is None:
             return "error: unknown tool %s" % name
+        # lsp is read-only except rename, which writes: plan mode and
+        # read-only sub-agent roles (allowed list inside READ_ONLY_TOOLS)
+        # refuse rename while keeping the other actions available.
+        if name == "lsp" and (args or {}).get("action") == "rename" \
+                and (ctx.plan_mode or (agent_def is not None
+                     and agent_def.get("allowed_tools") is not None
+                     and set(agent_def["allowed_tools"])
+                     <= set(READ_ONLY_TOOLS))):
+            return ("error: plan mode / read-only role — lsp rename "
+                    "writes files and is blocked. Present your plan to "
+                    "the user; writes unlock when plan mode is off.")
         if ctx.plan_mode and name in WRITE_TOOLS:
             return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
                     "writes, edits, shell commands and scaffolding unlock when the user "
@@ -6275,7 +6509,10 @@ def run_tool(ctx, name, args):
             result = "error: %s: %s" % (type(e).__name__, e)
         finally:
             ctx.auto_yes = saved_auto_yes
-        if name in ("write_file", "edit_file") and not result.startswith("error"):
+        if (name in ("write_file", "edit_file")
+                or (name == "lsp"
+                    and (args or {}).get("action") == "rename")) \
+                and not result.startswith("error"):
             result += _run_hook(ctx, "after_write")
         if name in UNTRUSTED_TOOLS and not result.startswith("error"):
             result = wrap_untrusted_content(name, result)

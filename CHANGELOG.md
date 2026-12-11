@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- LSP hover and rename actions in the `lsp` tool (fixes #276).
+  `hover` returns the server's type/docstring text for the symbol at a
+  1-based line/column (markdown/plaintext contents, capped at 4000
+  chars); `rename` with `new_name` asks the server for a
+  WorkspaceEdit and applies it across the project through the
+  checkpoint machinery, so `/undo` reverts it. Every edit is validated
+  before anything is written — files must resolve inside the project
+  root, exist and be UTF-8, ranges must be sane and non-overlapping —
+  and an edit outside the root (or a create/rename/delete file
+  operation) refuses the whole rename with nothing written. Rename is
+  blocked in plan mode and for read-only sub-agent roles while the
+  other actions stay available. 4 new selftests extend `TestLspTool`
+  and the fake LSP server (hover, multi-file rename + undo,
+  outside-root refusal, plan-mode block) (766 total).
+
 - Renamed Nexvora to Hukix everywhere: `hukix` command, `hukix.py`, `.hukix/` project folder, `HUKIX.md`, `HUKIX_*` env vars, docs and VS Code extension.
 
 - Trusted-folder prompt before loading project config, hooks and MCP servers (fixes #86). On first run in a project that wants to load anything project-supplied — hooks, MCP servers, memory files, commands, skills, agents — Hukix lists what would load and asks whether to trust the folder. Trust is remembered per directory in `~/.hukix/trusted-folders.json` (mode 0600, outside the project) and revocable with `hukix trust revoke`; `hukix trust` shows the status, `hukix trust allow` trusts the folder. `--yes` trusts the folder for that session only, and runs that cannot ask (non-tty, machine-readable output, `CI` set, detached runs) stay untrusted unless the folder is already remembered. Untrusted projects still work with built-in tools only: hooks, MCP servers, `auto_yes` and `allow_shell` are dropped from the project config and project memory, commands, skills, agents and plugin bundles are not loaded, MCP servers declared in a project `.mcp.json` are gated the same way, `permissions.json` "allow" rules do not auto-approve anything, and `shell_env_allowlist` is dropped. 21 new selftests (758 total).

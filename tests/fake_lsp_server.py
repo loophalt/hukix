@@ -13,6 +13,11 @@ project on disk instead of analysing anything:
   .py files (so a use in main.py resolves cross-file to helper.py).
 - textDocument/references: every `<word>(` call site in the project,
   excluding the definition line itself.
+- textDocument/hover: markdown naming the word and its definition line.
+- textDocument/rename: a WorkspaceEdit replacing every whole-word
+  occurrence in the project. FAKE_LSP_RENAME_OUTSIDE=1 adds one edit
+  for a file outside the project root, so tests can prove the client
+  refuses the whole rename and writes nothing.
 - shutdown / exit: the polite LSP goodbye.
 
 Lifecycle events (started / shutdown / exit) are appended to the file
@@ -121,7 +126,9 @@ while True:
         ROOT = uri_to_path(root_uri) if root_uri else Path.cwd()
         send({"jsonrpc": "2.0", "id": rid, "result": {
             "capabilities": {"definitionProvider": True,
-                             "referencesProvider": True},
+                             "referencesProvider": True,
+                             "hoverProvider": True,
+                             "renameProvider": True},
             "serverInfo": {"name": "fake-lsp", "version": "0"}}})
     elif method == "textDocument/didOpen":
         doc = params.get("textDocument") or {}
@@ -160,6 +167,53 @@ while True:
                 for match in pattern.finditer(line):
                     found.append(location(path, lno, match.start(1)))
         send({"jsonrpc": "2.0", "id": rid, "result": found})
+    elif method == "textDocument/hover":
+        word = word_at((params.get("textDocument") or {}).get("uri", ""),
+                       params.get("position") or {})
+        definition = ""
+        pattern = re.compile(r"^(?:def|class)\s+%s\b" % re.escape(word))
+        for path in project_files():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if pattern.match(line):
+                    definition = line.strip()
+                    break
+            if definition:
+                break
+        result = None
+        if word:
+            value = "```python\n%s\n```\n\nFake hover for `%s`." % (
+                definition or word, word)
+            result = {"contents": {"kind": "markdown", "value": value}}
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "textDocument/rename":
+        word = word_at((params.get("textDocument") or {}).get("uri", ""),
+                       params.get("position") or {})
+        new_name = params.get("newName") or ""
+        changes = {}
+        if word and new_name:
+            pattern = re.compile(r"\b%s\b" % re.escape(word))
+            for path in project_files():
+                edits = []
+                lines = path.read_text(encoding="utf-8").splitlines()
+                for lno, line in enumerate(lines):
+                    for match in pattern.finditer(line):
+                        edits.append({
+                            "range": {
+                                "start": {"line": lno,
+                                          "character": match.start()},
+                                "end": {"line": lno,
+                                        "character": match.end()}},
+                            "newText": new_name})
+                if edits:
+                    changes[path.as_uri()] = edits
+            if os.environ.get("FAKE_LSP_RENAME_OUTSIDE"):
+                outside = ROOT.parent / "outside-rename-target.py"
+                changes[outside.as_uri()] = [{
+                    "range": {"start": {"line": 0, "character": 0},
+                              "end": {"line": 0, "character": 1}},
+                    "newText": new_name}]
+        send({"jsonrpc": "2.0", "id": rid,
+              "result": {"changes": changes}})
     elif method == "shutdown":
         mark("shutdown")
         send({"jsonrpc": "2.0", "id": rid, "result": None})
