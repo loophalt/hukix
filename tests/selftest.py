@@ -2486,6 +2486,181 @@ class TestMemoryImports(unittest.TestCase):
         out = la.expand_memory_imports(text, self.tmp)
         self.assertEqual(out, text)
 
+
+class TestFileMentions(unittest.TestCase):
+    # Issue #280: @path file mentions in REPL / one-shot prompts
+    # attach the file's contents inline.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, print_fn=lambda s: None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, rel, content):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            p.write_bytes(content)
+        else:
+            p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_mention_attaches_file_contents(self):
+        self._write("src/auth.py", "def login():\n    return True\n")
+        out = la.expand_file_mentions(
+            self.ctx, "@src/auth.py explain this")
+        self.assertIn("@src/auth.py explain this", out)
+        self.assertIn('<attached-file path="src/auth.py">', out)
+        self.assertIn("def login():", out)
+        self.assertIn("</attached-file>", out)
+
+    def test_mention_at_line_start_attaches(self):
+        self._write("notes.md", "Remember the deadline.")
+        out = la.expand_file_mentions(self.ctx, "@notes.md what is this")
+        self.assertIn("Remember the deadline.", out)
+        self.assertIn('<attached-file path="notes.md">', out)
+
+    def test_non_file_tokens_are_untouched(self):
+        text = ("Ping @someone about this\n"
+                "@decorator\ndef f(): pass\n"
+                "mail me at user@example.com")
+        self.assertEqual(la.expand_file_mentions(self.ctx, text), text)
+
+    def test_missing_file_is_untouched(self):
+        out = la.expand_file_mentions(
+            self.ctx, "@no-such-file.py explain")
+        self.assertEqual(out, "@no-such-file.py explain")
+
+    def test_outside_root_is_refused_with_note(self):
+        proj = self.root / "proj"
+        proj.mkdir()
+        (self.root / "secret.txt").write_text("top secret",
+                                              encoding="utf-8")
+        ctx = la.Context(str(proj), print_fn=lambda s: None)
+        out = la.expand_file_mentions(ctx, "@../secret.txt show me")
+        self.assertIn("@../secret.txt show me", out)
+        self.assertIn("escapes the project root", out)
+        self.assertNotIn("top secret", out)
+        self.assertNotIn("<attached-file", out)
+
+    def test_absolute_outside_root_is_refused(self):
+        outside = Path(tempfile.mkdtemp())
+        try:
+            secret = outside / "secret.txt"
+            secret.write_text("top secret", encoding="utf-8")
+            out = la.expand_file_mentions(
+                self.ctx, "@%s show me" % secret)
+            self.assertIn("escapes the project root", out)
+            self.assertNotIn("top secret", out)
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_binary_file_is_refused_with_note(self):
+        self._write("blob.bin", b"\x00\x01\x02binary")
+        out = la.expand_file_mentions(self.ctx, "@blob.bin what is this")
+        self.assertIn("binary file", out)
+        self.assertNotIn("<attached-file", out)
+
+    def test_oversized_file_is_refused_with_note(self):
+        self._write("big.txt", "x" * (la.MAX_READ_FILE_BYTES + 1))
+        out = la.expand_file_mentions(self.ctx, "@big.txt summarise")
+        self.assertIn("too large to attach", out)
+        self.assertNotIn("<attached-file", out)
+
+    def test_same_file_mentioned_twice_attaches_once(self):
+        self._write("a.py", "print(1)\n")
+        out = la.expand_file_mentions(
+            self.ctx, "@a.py and @a.py again")
+        self.assertEqual(out.count("<attached-file"), 1)
+        self.assertIn("print(1)", out)
+
+    def test_trailing_sentence_punctuation_is_not_part_of_path(self):
+        self._write("auth.py", "def login(): pass\n")
+        out = la.expand_file_mentions(
+            self.ctx, "Look at @auth.py. What does it do?")
+        self.assertIn("def login(): pass", out)
+
+    def test_parse_agent_mention_passes_file_mention_through(self):
+        self.ctx.agents = {"reviewer": {
+            "name": "reviewer", "description": "Review code read-only"}}
+        agent, rest, err = la.parse_agent_mention(
+            self.ctx, "@reviewer check the auth module")
+        self.assertIsNone(err)
+        self.assertEqual(rest, "check the auth module")
+        self.assertEqual(agent["description"], "Review code read-only")
+        agent, rest, err = la.parse_agent_mention(
+            self.ctx, "@src/auth.py explain this")
+        self.assertIsNone(agent)
+        self.assertIsNone(err)
+        self.assertEqual(rest, "@src/auth.py explain this")
+        _, _, err = la.parse_agent_mention(self.ctx, "@nope do it")
+        self.assertIn("no sub-agent named 'nope'", err)
+
+    def test_one_shot_prompt_expands_mentions(self):
+        self._write("auth.py", "def login(): pass\n")
+
+        class StubProvider:
+            name = "stub"
+            model = "stub-1"
+
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, user_text, **kwargs):
+            seen["text"] = user_text
+            return la.TurnResult("done")
+
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        try:
+            with patch.object(la, "make_provider",
+                              return_value=StubProvider()), \
+                    patch.object(la, "agent_turn", side_effect=fake_turn), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                rc = la.main(["--cwd", self.tmp, "@auth.py", "explain"])
+            self.assertEqual(rc, 0)
+            self.assertIn("def login(): pass", seen["text"])
+            self.assertIn('<attached-file path="auth.py">', seen["text"])
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+            else:
+                os.environ.pop("HOME", None)
+
+    def test_repl_expands_mentions(self):
+        self._write("auth.py", "def login(): pass\n")
+
+        class StubProvider:
+            name = "stub"
+            model = "stub-1"
+
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, user_text, **kwargs):
+            seen["text"] = user_text
+            return la.TurnResult("done")
+
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        try:
+            with patch.object(la, "make_provider",
+                              return_value=StubProvider()), \
+                    patch.object(la, "agent_turn", side_effect=fake_turn), \
+                    patch("builtins.input", side_effect=[
+                        "@auth.py explain", "/exit"]), \
+                    patch("sys.stdout", new_callable=io.StringIO):
+                rc = la.main(["--cwd", self.tmp])
+            self.assertEqual(rc, 0)
+            self.assertIn("def login(): pass", seen["text"])
+            self.assertIn('<attached-file path="auth.py">', seen["text"])
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+            else:
+                os.environ.pop("HOME", None)
+
+
 class TestHierarchicalMemory(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
