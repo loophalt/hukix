@@ -227,7 +227,7 @@ a `.vsix`; settings and the command list are in
 
 | Tool | What it does |
 |---|---|
-| `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
+| `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
 | `remember` | Save one distilled project fact to auto-memory (`.nexvora/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
@@ -372,7 +372,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 737 tests, no network or API key —
+python3 -m unittest tests.selftest   # 741 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

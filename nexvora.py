@@ -288,7 +288,7 @@ def render_transcript(messages):
 TOOL_SPECS = [
     {
         "name": "read_file",
-        "description": "Read a text file inside the project. Returns the file with line numbers. Optionally pass start_line/end_line (1-based) for a range.",
+        "description": "Read a text file inside the project. Returns the file with line numbers. Optionally pass start_line/end_line (1-based) for a range. A Jupyter notebook (.ipynb) is rendered cell by cell — cell outputs are summarised, never dumped; pass a line range to see the raw JSON instead.",
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
             "start_line": {"type": "integer", "description": "First line to return (1-based)"},
@@ -1419,6 +1419,90 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix="", hasher=None):
     return "".join(output)
 
 
+def _count_notebook_text_lines(value):
+    """Number of lines in a notebook text value (str or list of str)."""
+    if isinstance(value, list):
+        value = "".join(str(part) for part in value)
+    value = str(value)
+    if not value:
+        return 0
+    return value.count("\n") + (0 if value.endswith("\n") else 1)
+
+
+def _notebook_output_summary(outputs):
+    """One-line summary of a cell's outputs, e.g. '3 lines, 1 image'.
+
+    Outputs are summarised, never dumped: a notebook can carry
+    megabytes of base64 images and paged text that would flood the
+    context. Returns "" when there is nothing worth summarising.
+    """
+    text_lines = 0
+    images = 0
+    for out in outputs:
+        if not isinstance(out, dict):
+            continue
+        kind = out.get("output_type")
+        if kind == "stream":
+            text_lines += _count_notebook_text_lines(out.get("text", ""))
+        elif kind in ("execute_result", "display_data"):
+            data = out.get("data") or {}
+            if isinstance(data, dict):
+                for mime, value in data.items():
+                    if mime == "text/plain":
+                        text_lines += _count_notebook_text_lines(value)
+                    elif mime.startswith("image/"):
+                        images += 1
+        elif kind == "error":
+            text_lines += len(out.get("traceback") or [])
+    parts = []
+    if text_lines:
+        parts.append("%d line%s" % (text_lines, "" if text_lines == 1 else "s"))
+    if images:
+        parts.append("%d image%s" % (images, "" if images == 1 else "s"))
+    return ", ".join(parts)
+
+
+def _render_notebook(p):
+    """Render a Jupyter notebook (.ipynb) as readable cells.
+
+    Returns (text, sha256_hexdigest), or None when the file is not a
+    parseable notebook — the caller then falls back to the plain-text
+    read with a note. Cell outputs are summarised in one line each
+    (issue #275). Editing cells is out of scope: this is the read
+    path only.
+    """
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (p, e))
+    try:
+        notebook = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(notebook, dict) or not isinstance(notebook.get("cells"), list):
+        return None
+    cells = notebook["cells"]
+    lines = ["Jupyter notebook: %s (%d cell%s)"
+             % (p.name, len(cells), "" if len(cells) == 1 else "s")]
+    for index, cell in enumerate(cells, start=1):
+        if not isinstance(cell, dict):
+            continue
+        cell_type = cell.get("cell_type", "unknown")
+        source = cell.get("source", "")
+        if isinstance(source, list):
+            source = "".join(str(part) for part in source)
+        elif not isinstance(source, str):
+            source = str(source)
+        lines.append("")
+        lines.append("[%d] %s:" % (index, cell_type))
+        lines.append(source.rstrip("\n") if source else "(empty cell)")
+        outputs = cell.get("outputs") or []
+        if cell_type == "code" and outputs:
+            summary = _notebook_output_summary(outputs)
+            lines.append("output: %s" % (summary or "(content omitted)"))
+    return "\n".join(lines), hashlib.sha256(data).hexdigest()
+
+
 def tool_read_file(ctx, path, start_line=None, end_line=None):
     p = _resolve(ctx, path)
     if not p.is_file():
@@ -1450,8 +1534,25 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
                 % (path, mime_type, actual_size))
     encoding = "utf-8" if utf8_valid else "latin-1"
     prefix = ""
+    if p.suffix.lower() == ".ipynb" and not ranged:
+        # A notebook renders cell by cell (issue #275); a ranged read
+        # falls through to the plain-text path and shows the raw JSON.
+        # Stat before reading, so a change made during the read shows
+        # up as stale later; the digest comes from the bytes read.
+        try:
+            before = p.stat()
+        except OSError as e:
+            raise ToolError("cannot read %s: %s" % (path, e))
+        rendered = _render_notebook(p)
+        if rendered is not None:
+            text, digest = rendered
+            ctx.note_read(p, (before.st_mtime_ns, before.st_size,
+                              before.st_dev, before.st_ino, digest))
+            return _truncate(text)
+        prefix = ("Note: %s is not a parseable Jupyter notebook; "
+                  "showing the raw file as text.\n" % path)
     if not utf8_valid:
-        prefix = "Note: decoded non-UTF-8 text using ISO-8859-1 (Latin-1).\n"
+        prefix += "Note: decoded non-UTF-8 text using ISO-8859-1 (Latin-1).\n"
     # Stat before reading, so a change made during the read shows up as
     # stale later; the digest comes from the bytes actually read.
     try:

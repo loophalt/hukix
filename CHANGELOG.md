@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Jupyter notebook support (fixes #275). `read_file` on a `.ipynb`
+  file now renders the notebook cell by cell — cell index, cell type
+  (code/markdown/raw) and source text — instead of dumping raw JSON
+  full of outputs and base64 images. Cell outputs are summarised in
+  one line (e.g. `output: 3 lines, 1 image`) and never dumped; a
+  malformed notebook falls back to the plain-text read with a note,
+  and a ranged read shows the raw JSON. The notebook read counts
+  for the prior-read rule exactly like a text read, so `edit_file`
+  works after it. 4 new selftests (741 total).
+
 - DeepSeek provider preset (fixes #277). `nexvora --provider deepseek`
   now resolves with only `DEEPSEEK_API_KEY` set, following the
   moonshot/groq/mistral pattern: `https://api.deepseek.com/v1` with

@@ -360,6 +360,70 @@ class ToolTest(unittest.TestCase):
             result = la.run_tool(self.ctx, "read_file", {"path": "many.txt"})
         self.assertEqual(result, "1\tone\n2\ttwo")
 
+    def test_read_file_renders_notebook_cells(self):
+        notebook = {
+            "cells": [
+                {"cell_type": "markdown",
+                 "source": ["# Title\n", "Some text"]},
+                {"cell_type": "code", "execution_count": 1,
+                 "source": ["print('hi')"],
+                 "outputs": [
+                     {"output_type": "stream", "name": "stdout",
+                      "text": ["hi\n"]},
+                     {"output_type": "display_data",
+                      "data": {"text/plain": ["<Figure>"],
+                               "image/png": "iVBORw0KGgoAAAANSUhEUg=="},
+                      "metadata": {}},
+                 ]},
+                {"cell_type": "code", "execution_count": 2,
+                 "source": "x = 1", "outputs": []},
+            ],
+            "metadata": {}, "nbformat": 4, "nbformat_minor": 5,
+        }
+        (self.root / "nb.ipynb").write_text(json.dumps(notebook),
+                                            encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "nb.ipynb"})
+        self.assertIn("Jupyter notebook: nb.ipynb (3 cells)", result)
+        self.assertIn("[1] markdown:", result)
+        self.assertIn("# Title", result)
+        self.assertIn("[2] code:", result)
+        self.assertIn("print('hi')", result)
+        self.assertIn("output: 2 lines, 1 image", result)
+        self.assertNotIn("iVBORw0KGgo", result)
+        self.assertNotIn("<Figure>", result)
+        self.assertIn("[3] code:", result)
+
+    def test_read_file_malformed_notebook_falls_back_to_text(self):
+        (self.root / "bad.ipynb").write_text("{not json", encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {"path": "bad.ipynb"})
+        self.assertIn("not a parseable Jupyter notebook", result)
+        self.assertIn("1\t{not json", result)
+
+    def test_read_file_notebook_range_shows_raw_json(self):
+        notebook = {"cells": [
+            {"cell_type": "code", "source": ["x = 1"], "outputs": []},
+            {"cell_type": "markdown", "source": ["notes"]},
+        ], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+        (self.root / "nb.ipynb").write_text(json.dumps(notebook),
+                                            encoding="utf-8")
+        result = la.run_tool(self.ctx, "read_file", {
+            "path": "nb.ipynb", "start_line": 1, "end_line": 1,
+        })
+        self.assertTrue(result.startswith("1\t"))
+        self.assertIn("cells", result)
+
+    def test_read_file_notebook_counts_as_prior_read(self):
+        notebook = {"cells": [
+            {"cell_type": "code", "source": ["x = 1"], "outputs": []},
+        ], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+        (self.root / "nb.ipynb").write_text(json.dumps(notebook),
+                                            encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "nb.ipynb"})
+        out = la.run_tool(self.ctx, "edit_file", {
+            "path": "nb.ipynb", "old_text": "x = 1", "new_text": "x = 2",
+        })
+        self.assertIn("edited nb.ipynb", out)
+
     def test_edit_requires_unique_match(self):
         la.run_tool(self.ctx, "write_file", {"path": "x.py", "content": "dup\ndup\n"})
         result = la.run_tool(self.ctx, "edit_file",
