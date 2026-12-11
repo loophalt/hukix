@@ -51,6 +51,7 @@ import copy
 import difflib
 import fnmatch
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -8543,6 +8544,9 @@ class OpenAIProvider:
             {"model": self.model, "messages": self._convert(system, messages),
              "tools": tools},
             {"Authorization": "Bearer " + self.api_key})
+        return self._parse_chat_response(data)
+
+    def _parse_chat_response(self, data):
         msg = (data.get("choices") or [{}])[0].get("message") or {}
         calls = []
         for tc in msg.get("tool_calls") or []:
@@ -8615,6 +8619,370 @@ class OpenAIProvider:
              "stream_options": {"include_usage": True}},
             {"Authorization": "Bearer " + self.api_key})
         return self._parse_stream(events, on_text)
+
+
+# --------------------------------------------------------------------------
+# Cloud providers (issue #33): Azure OpenAI and AWS Bedrock, for teams
+# deploying inside a company cloud where the public endpoints are not
+# reachable/allowed. Azure speaks the OpenAI chat dialect but with
+# deployment-based URLs, an api-version parameter and api-key auth.
+# Bedrock speaks the Converse API, signed with SigV4; its streaming
+# variant returns AWS event-stream frames, parsed below. Both map to
+# the same internal {text, tool_calls, usage} shape as every provider,
+# and both are selectable via --provider / config / env like the rest.
+# --------------------------------------------------------------------------
+
+AZURE_DEFAULT_API_VERSION = "2024-10-21"
+BEDROCK_DEFAULT_MODEL = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+class AzureOpenAIProvider(OpenAIProvider):
+    """Azure OpenAI: deployment URL + api-version + api-key header.
+
+    ``model`` is the Azure deployment name (Azure routes by deployment,
+    not by model id), so --model / AZURE_OPENAI_DEPLOYMENT names the
+    deployment to call. Message conversion, tool payloads and stream
+    parsing are the OpenAI ones, inherited unchanged.
+    """
+
+    name = "azure"
+
+    def __init__(self, api_key, deployment, endpoint,
+                 api_version=AZURE_DEFAULT_API_VERSION):
+        super().__init__(api_key, deployment, endpoint)
+        self.endpoint = endpoint.rstrip("/")
+        self.api_version = api_version
+
+    def with_model(self, model):
+        return AzureOpenAIProvider(self.api_key, model, self.endpoint,
+                                   self.api_version)
+
+    def _chat_url(self):
+        return ("%s/openai/deployments/%s/chat/completions?api-version=%s"
+                % (self.endpoint,
+                   urllib.parse.quote(self.model, safe=""),
+                   urllib.parse.quote(self.api_version, safe="")))
+
+    def _headers(self):
+        return {"api-key": self.api_key}
+
+    def chat(self, system, messages):
+        data = _http_json(
+            self._chat_url(),
+            {"messages": self._convert(system, messages),
+             "tools": self._tools_payload()},
+            self._headers())
+        return self._parse_chat_response(data)
+
+    def chat_stream(self, system, messages, on_text):
+        events = _http_sse(
+            self._chat_url(),
+            {"messages": self._convert(system, messages),
+             "tools": self._tools_payload(), "stream": True,
+             "stream_options": {"include_usage": True}},
+            self._headers())
+        return self._parse_stream(events, on_text)
+
+
+def _sigv4_headers(method, url, body, access_key, secret_key,
+                   region, service="bedrock", session_token=None,
+                   now=None):
+    """AWS Signature Version 4 headers for one request.
+
+    Signs host + x-amz-date (plus x-amz-security-token when a session
+    token is present) over the exact body bytes, so the caller must
+    send ``body`` unchanged. ``now`` is injectable for recorded-fixture
+    selftests; production passes None for the current UTC time.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    date = stamp[:8]
+    headers = {"host": parsed.netloc, "x-amz-date": stamp}
+    if session_token:
+        headers["x-amz-security-token"] = session_token
+    signed = ";".join(sorted(headers))
+    canonical_headers = "".join("%s:%s\n" % (k, headers[k].strip())
+                                for k in sorted(headers))
+    canonical = "\n".join([
+        method, parsed.path or "/", parsed.query, canonical_headers,
+        signed, hashlib.sha256(body).hexdigest()])
+    scope = "%s/%s/%s/aws4_request" % (date, region, service)
+    to_sign = "\n".join([
+        "AWS4-HMAC-SHA256", stamp, scope,
+        hashlib.sha256(canonical.encode("utf-8")).hexdigest()])
+
+    def _hmac(key, msg):
+        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    signing_key = _hmac(_hmac(_hmac(_hmac(
+        ("AWS4" + secret_key).encode("utf-8"), date), region), service),
+        "aws4_request")
+    signature = hmac.new(signing_key, to_sign.encode("utf-8"),
+                         hashlib.sha256).hexdigest()
+    out = {"Authorization": (
+        "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, "
+        "Signature=%s" % (access_key, scope, signed, signature)),
+        "X-Amz-Date": stamp}
+    if session_token:
+        out["X-Amz-Security-Token"] = session_token
+    return out
+
+
+def _parse_event_stream(data):
+    """Decode AWS event-stream frames into (headers, payload) pairs.
+
+    Frame: 4-byte total length, 4-byte headers length, 4-byte prelude
+    CRC, headers, payload, 4-byte message CRC. Header values here are
+    strings (type 7) in practice; other types are skipped by length.
+    Truncated trailing bytes end the parse instead of raising — a cut
+    stream should surface as a partial reply, not a crash.
+    """
+    frames = []
+    pos = 0
+    while pos + 12 <= len(data):
+        total = struct.unpack(">I", data[pos:pos + 4])[0]
+        headers_len = struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        if total < 16 or pos + total > len(data):
+            break
+        headers = {}
+        hpos = pos + 12
+        hend = hpos + headers_len
+        while hpos < hend:
+            name_len = data[hpos]
+            hpos += 1
+            name = data[hpos:hpos + name_len].decode("utf-8", "replace")
+            hpos += name_len
+            if hpos >= hend:
+                break
+            value_type = data[hpos]
+            hpos += 1
+            if value_type == 7:  # string
+                value_len = struct.unpack(">H", data[hpos:hpos + 2])[0]
+                hpos += 2
+                headers[name] = data[hpos:hpos + value_len].decode(
+                    "utf-8", "replace")
+                hpos += value_len
+            elif value_type in (0, 1):  # bool true/false: no value bytes
+                headers[name] = value_type == 0
+            elif value_type == 2:  # byte
+                hpos += 1
+            elif value_type == 3:  # short
+                hpos += 2
+            elif value_type in (4, 8):  # int / float
+                hpos += 4
+            elif value_type in (5, 9):  # long / double / timestamp
+                hpos += 8
+            elif value_type == 6:  # byte array
+                value_len = struct.unpack(">H", data[hpos:hpos + 2])[0]
+                hpos += 2 + value_len
+            else:
+                break
+        payload = data[hend:pos + total - 4]
+        frames.append((headers, payload))
+        pos += total
+    return frames
+
+
+class BedrockProvider:
+    """AWS Bedrock Converse API, SigV4-signed (issue #33).
+
+    ``model`` is a Bedrock model id or inference-profile id (e.g.
+    ``us.anthropic.claude-sonnet-4-5-20250929-v1:0``). Credentials are
+    the standard AWS env vars; a session token is honoured when set.
+    """
+
+    name = "bedrock"
+    supports_vision = True
+
+    def __init__(self, access_key, secret_key, model, region="us-east-1",
+                 session_token=None):
+        self.access_key = access_key
+        self.secret_key = secret_key
+        # Doctor / redaction code reads api_key generically; never log it.
+        self.api_key = secret_key
+        self.model = model
+        self.region = region
+        self.session_token = session_token
+        self.base_url = "https://bedrock-runtime.%s.amazonaws.com" % region
+
+    def with_model(self, model):
+        return BedrockProvider(self.access_key, self.secret_key, model,
+                               self.region, self.session_token)
+
+    def _url(self, stream=False):
+        return ("%s/model/%s/%s" % (
+            self.base_url, urllib.parse.quote(self.model, safe=""),
+            "converse-stream" if stream else "converse"))
+
+    def _convert(self, system, messages):
+        out = []
+        for m in messages:
+            if m["role"] == "user":
+                out.append({"role": "user",
+                            "content": [{"text": m["content"]}]})
+            elif m["role"] == "assistant":
+                blocks = []
+                if m.get("content"):
+                    blocks.append({"text": m["content"]})
+                for tc in m.get("tool_calls", []):
+                    blocks.append({"toolUse": {
+                        "toolUseId": tc["id"], "name": tc["name"],
+                        "input": tc["args"]}})
+                out.append({"role": "assistant", "content": blocks})
+            elif m["role"] == "tool":
+                block = {"toolResult": {
+                    "toolUseId": m["tool_call_id"],
+                    "content": [{"text": m["content"]}]}}
+                image = m.get("image")
+                if image:
+                    fmt = image["media_type"].split("/")[-1]
+                    block["toolResult"]["content"].append({"image": {
+                        "format": "jpeg" if fmt == "jpg" else fmt,
+                        "source": {"bytes": image["data"]}}})
+                if out and out[-1]["role"] == "user" and any(
+                        "toolResult" in b for b in out[-1]["content"]):
+                    out[-1]["content"].append(block)
+                else:
+                    out.append({"role": "user", "content": [block]})
+        return out
+
+    def _payload(self, system, messages):
+        return {
+            "system": [{"text": system}],
+            "messages": self._convert(system, messages),
+            "toolConfig": {"tools": [
+                {"toolSpec": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "inputSchema": {"json": {
+                        "type": "object",
+                        "properties": _spec_schema(t)[0],
+                        "required": _spec_schema(t)[1]}}}}
+                for t in all_tool_specs()]},
+            "inferenceConfig": {"maxTokens": 8192},
+        }
+
+    def _post(self, stream, system, messages):
+        body = json.dumps(self._payload(system, messages)).encode("utf-8")
+        url = self._url(stream=stream)
+        headers = _sigv4_headers(
+            "POST", url, body, self.access_key, self.secret_key,
+            self.region, session_token=self.session_token)
+        headers["Content-Type"] = "application/json"
+        headers["User-Agent"] = _PROVIDER_UA
+        req = urllib.request.Request(url, data=body, headers=headers,
+                                     method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:600]
+            raise ProviderError(classify_provider_error(e.code, detail),
+                                "provider HTTP %d: %s" % (e.code, detail))
+        except urllib.error.URLError as e:
+            raise ProviderError("network",
+                                "provider unreachable: %s" % e.reason)
+
+    def _parse_response(self, data):
+        message = ((data.get("output") or {}).get("message") or {})
+        text, calls = "", []
+        for block in message.get("content") or []:
+            if "text" in block:
+                text += block.get("text") or ""
+            elif "toolUse" in block:
+                tool_use = block["toolUse"] or {}
+                raw_input = tool_use.get("input")
+                if raw_input is None:
+                    raw_input = {}
+                call = {"id": tool_use.get("toolUseId", ""),
+                        "name": tool_use.get("name", ""),
+                        "args": raw_input if isinstance(raw_input, dict)
+                        else {}}
+                if not isinstance(raw_input, dict):
+                    call["args_error"] = ("expected a JSON object, got %s"
+                                          % type(raw_input).__name__)
+                    call["args_raw"] = json.dumps(raw_input)
+                calls.append(call)
+        usage = data.get("usage") or {}
+        return {"text": text, "tool_calls": calls,
+                "usage": _usage(usage.get("inputTokens", 0),
+                                usage.get("outputTokens", 0),
+                                cached_input=usage.get(
+                                    "cacheReadInputTokens", 0),
+                                cache_creation_input=usage.get(
+                                    "cacheWriteInputTokens", 0))}
+
+    def chat(self, system, messages):
+        raw = self._post(False, system, messages)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as e:
+            raise ProviderError("unknown",
+                                "provider returned invalid JSON: %s" % e)
+        return self._parse_response(data)
+
+    def _parse_stream(self, frames, on_text):
+        text, calls = "", []
+        usage = {"input": 0, "output": 0}
+        pending = {}  # contentBlockIndex -> {id, name, args_str}
+        for headers, payload in frames:
+            if headers.get(":message-type") == "exception":
+                raise ProviderError(
+                    "unknown", "provider error: %s: %s" % (
+                        headers.get(":exception-type", "exception"),
+                        payload.decode("utf-8", "replace")[:300]))
+            try:
+                event = json.loads(payload.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            # ConverseStream events arrive wrapped: {"contentBlockDelta":
+            # {...}}; tolerate the bare form too.
+            kind = headers.get(":event-type")
+            if kind and isinstance(event.get(kind), dict):
+                event = event[kind]
+            elif len(event) == 1:
+                kind, event = next(iter(event.items()))
+            if kind == "contentBlockStart":
+                tool_use = (event.get("start") or {}).get("toolUse") or {}
+                if tool_use:
+                    pending[event.get("contentBlockIndex", 0)] = {
+                        "id": tool_use.get("toolUseId", ""),
+                        "name": tool_use.get("name", ""), "args_str": ""}
+            elif kind == "contentBlockDelta":
+                delta = event.get("delta") or {}
+                if delta.get("text"):
+                    text += delta["text"]
+                    on_text(delta["text"])
+                tool_delta = delta.get("toolUse") or {}
+                slot = pending.get(event.get("contentBlockIndex", 0))
+                if slot is not None and tool_delta.get("input"):
+                    slot["args_str"] += tool_delta["input"]
+            elif kind == "contentBlockStop":
+                slot = pending.pop(event.get("contentBlockIndex", 0), None)
+                if slot is not None:
+                    calls.append(self._finish_call(slot))
+            elif kind == "metadata":
+                reported = event.get("usage") or {}
+                usage = {"input": reported.get("inputTokens", 0),
+                         "output": reported.get("outputTokens", 0)}
+        for index in sorted(pending):  # cut stream: never drop a call
+            calls.append(self._finish_call(pending[index]))
+        return {"text": text, "tool_calls": calls, "usage": usage}
+
+    @staticmethod
+    def _finish_call(slot):
+        args, err = _decode_call_args(slot["args_str"] or "{}")
+        call = {"id": slot["id"], "name": slot["name"], "args": args}
+        if err:
+            call["args_error"] = err
+            call["args_raw"] = slot["args_str"]
+        return call
+
+    def chat_stream(self, system, messages, on_text):
+        raw = self._post(True, system, messages)
+        return self._parse_stream(_parse_event_stream(raw), on_text)
 
 
 def _model_env():
@@ -9215,6 +9583,40 @@ def make_provider(provider_name=None, model=None):
                               "https://api.mistral.ai/v1")
         prov.name = "mistral"
         return prov
+    if provider_name == "azure":
+        # Azure OpenAI: deployment-based URL, api-version, api-key auth.
+        key = os.environ.get("AZURE_OPENAI_API_KEY")
+        if not key:
+            key = _connector_key("custom.azure-openai")
+        if not key:
+            raise ToolError("AZURE_OPENAI_API_KEY is not set")
+        endpoint = (os.environ.get("AZURE_OPENAI_ENDPOINT")
+                    or os.environ.get("AZURE_OPENAI_BASE_URL") or "")
+        if not endpoint:
+            raise ToolError(
+                "AZURE_OPENAI_ENDPOINT is not set (e.g. "
+                "https://<resource>.openai.azure.com)")
+        deployment = (model or os.environ.get("AZURE_OPENAI_DEPLOYMENT")
+                      or _model_env() or "gpt-4.1")
+        return AzureOpenAIProvider(
+            key, deployment, endpoint,
+            os.environ.get("AZURE_OPENAI_API_VERSION")
+            or AZURE_DEFAULT_API_VERSION)
+    if provider_name == "bedrock":
+        # AWS Bedrock Converse API, SigV4-signed with the standard AWS
+        # credential env vars (session token honoured when present).
+        access_key = os.environ.get("AWS_ACCESS_KEY_ID")
+        secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY")
+        if not access_key or not secret_key:
+            raise ToolError(
+                "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not set")
+        region = (os.environ.get("AWS_REGION")
+                  or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1")
+        return BedrockProvider(
+            access_key, secret_key,
+            model or os.environ.get("BEDROCK_MODEL_ID") or _model_env()
+            or BEDROCK_DEFAULT_MODEL,
+            region, os.environ.get("AWS_SESSION_TOKEN"))
     if provider_name in LOCAL_PROVIDER_PRESETS:
         # Local runtime preset — no API key exists or is needed, so a
         # dummy key (the preset name) fills the Authorization header
@@ -12470,7 +12872,8 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
 
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
-                    "moonshot", "groq", "openrouter", "mistral"}
+                    "moonshot", "groq", "openrouter", "mistral",
+                    "azure", "bedrock"}
 
 
 def _config_value_summary(value):
@@ -13174,6 +13577,8 @@ PROVIDER_KEY_ENVS = {
     "groq": ("GROQ_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
     "mistral": ("MISTRAL_API_KEY",),
+    "azure": ("AZURE_OPENAI_API_KEY",),
+    "bedrock": ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
     "ollama": (),
     "lmstudio": (),
     "llamacpp": (),

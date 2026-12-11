@@ -11888,5 +11888,186 @@ class TestLspTool(unittest.TestCase):
         self.assertIn("helper.py:1:5", result)
 
 
+def _event_stream_frame(event_type, payload_obj):
+    """One AWS event-stream frame, as Bedrock ConverseStream sends."""
+    def header(name, value):
+        encoded = value.encode("utf-8")
+        return (bytes([len(name)]) + name.encode("utf-8") + b"\x07"
+                + struct.pack(">H", len(encoded)) + encoded)
+    headers = (header(":message-type", "event")
+               + header(":event-type", event_type)
+               + header(":content-type", "application/json"))
+    payload = json.dumps(payload_obj).encode("utf-8")
+    total = 12 + len(headers) + len(payload) + 4
+    prelude = struct.pack(">II", total, len(headers))
+    return (prelude + b"\x00\x00\x00\x00" + headers + payload
+            + b"\x00\x00\x00\x00")
+
+
+class TestCloudProviders(unittest.TestCase):
+    """Azure OpenAI + AWS Bedrock providers (#33), recorded fixtures."""
+
+    def test_azure_request_construction_and_response(self):
+        prov = la.AzureOpenAIProvider(
+            "key-1", "my-deployment",
+            "https://res.openai.azure.com/", "2024-10-21")
+        self.assertEqual(prov.name, "azure")
+        self.assertEqual(
+            prov._chat_url(),
+            "https://res.openai.azure.com/openai/deployments/"
+            "my-deployment/chat/completions?api-version=2024-10-21")
+        seen = {}
+
+        def fake_http_json(url, payload, headers, **kw):
+            seen.update(url=url, payload=payload, headers=headers)
+            return {"choices": [{"message": {
+                "content": "hi",
+                "tool_calls": [{"id": "c1", "function": {
+                    "name": "grep",
+                    "arguments": "{\"pattern\": \"x\"}"}}]}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+
+        with patch.object(la, "_http_json", fake_http_json):
+            out = prov.chat("sys", [{"role": "user", "content": "hello"}])
+        self.assertEqual(seen["headers"], {"api-key": "key-1"})
+        self.assertNotIn("model", seen["payload"])  # deployment routes
+        self.assertEqual(out["text"], "hi")
+        self.assertEqual(out["tool_calls"],
+                         [{"id": "c1", "name": "grep",
+                           "args": {"pattern": "x"}}])
+        self.assertEqual(out["usage"], {"input": 3, "output": 2})
+        clone = prov.with_model("other-deployment")
+        self.assertIn("/deployments/other-deployment/", clone._chat_url())
+
+    def test_make_provider_azure_and_bedrock(self):
+        env = {"AZURE_OPENAI_API_KEY": "k",
+               "AZURE_OPENAI_ENDPOINT": "https://res.openai.azure.com",
+               "AZURE_OPENAI_DEPLOYMENT": "dep-1"}
+        with patch.dict(os.environ, env, clear=True):
+            prov = la.make_provider("azure")
+        self.assertIsInstance(prov, la.AzureOpenAIProvider)
+        self.assertEqual(prov.model, "dep-1")
+        self.assertIn("azure", la.CONFIG_PROVIDERS)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(la.ToolError) as ctx:
+                la.make_provider("azure")
+            self.assertIn("AZURE_OPENAI_API_KEY", str(ctx.exception))
+            with self.assertRaises(la.ToolError) as ctx:
+                la.make_provider("bedrock")
+            self.assertIn("AWS_ACCESS_KEY_ID", str(ctx.exception))
+        env = {"AWS_ACCESS_KEY_ID": "AKID", "AWS_SECRET_ACCESS_KEY": "s",
+               "AWS_REGION": "eu-west-1", "AWS_SESSION_TOKEN": "tok"}
+        with patch.dict(os.environ, env, clear=True):
+            prov = la.make_provider("bedrock", "model-x")
+        self.assertIsInstance(prov, la.BedrockProvider)
+        self.assertEqual(prov.region, "eu-west-1")
+        self.assertEqual(prov.session_token, "tok")
+        self.assertEqual(
+            prov._url(),
+            "https://bedrock-runtime.eu-west-1.amazonaws.com"
+            "/model/model-x/converse")
+        self.assertIn("bedrock", la.CONFIG_PROVIDERS)
+
+    def test_bedrock_sigv4_signing(self):
+        # AWS documentation SigV4 example shape: fixed time, known
+        # credential scope and signed-header list.
+        headers = la._sigv4_headers(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+            "/model/m/converse",
+            b"{\"x\": 1}", "AKIDEXAMPLE", "secret", "us-east-1",
+            now=datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(headers["X-Amz-Date"], "20261211T120000Z")
+        self.assertTrue(headers["Authorization"].startswith(
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261211/us-east-1/"
+            "bedrock/aws4_request, SignedHeaders=host;x-amz-date, "
+            "Signature="))
+        signature = headers["Authorization"].rsplit("=", 1)[1]
+        self.assertEqual(len(signature), 64)
+        int(signature, 16)  # hex
+        # A different body must sign differently.
+        other = la._sigv4_headers(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+            "/model/m/converse",
+            b"{\"x\": 2}", "AKIDEXAMPLE", "secret", "us-east-1",
+            now=datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc))
+        self.assertNotEqual(other["Authorization"],
+                            headers["Authorization"])
+
+    def test_bedrock_convert_and_parse_response(self):
+        prov = la.BedrockProvider("AKID", "secret", "model-x")
+        messages = [
+            {"role": "user", "content": "find x"},
+            {"role": "assistant", "content": "looking",
+             "tool_calls": [{"id": "t1", "name": "grep",
+                             "args": {"pattern": "x"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": "a.py:1"},
+        ]
+        converted = prov._convert("sys", messages)
+        self.assertEqual(converted[0],
+                         {"role": "user", "content": [{"text": "find x"}]})
+        self.assertEqual(converted[1]["content"][1]["toolUse"]["name"],
+                         "grep")
+        self.assertEqual(
+            converted[2]["content"][0]["toolResult"]["toolUseId"], "t1")
+        payload = prov._payload("sys", messages)
+        self.assertEqual(payload["system"], [{"text": "sys"}])
+        tool_names = [t["toolSpec"]["name"]
+                      for t in payload["toolConfig"]["tools"]]
+        self.assertIn("grep", tool_names)
+        out = prov._parse_response({
+            "output": {"message": {"role": "assistant", "content": [
+                {"text": "done"},
+                {"toolUse": {"toolUseId": "t2", "name": "read_file",
+                             "input": {"path": "a.py"}}}]}},
+            "usage": {"inputTokens": 10, "outputTokens": 5}})
+        self.assertEqual(out["text"], "done")
+        self.assertEqual(out["tool_calls"],
+                         [{"id": "t2", "name": "read_file",
+                           "args": {"path": "a.py"}}])
+        self.assertEqual(out["usage"], {"input": 10, "output": 5})
+
+    def test_bedrock_stream_event_frames(self):
+        prov = la.BedrockProvider("AKID", "secret", "model-x")
+        raw = b"".join([
+            _event_stream_frame("messageStart",
+                                {"messageStart": {"role": "assistant"}}),
+            _event_stream_frame("contentBlockDelta", {
+                "contentBlockDelta": {"contentBlockIndex": 0,
+                                      "delta": {"text": "hel"}}}),
+            _event_stream_frame("contentBlockDelta", {
+                "contentBlockDelta": {"contentBlockIndex": 0,
+                                      "delta": {"text": "lo"}}}),
+            _event_stream_frame("contentBlockStart", {
+                "contentBlockStart": {
+                    "contentBlockIndex": 1,
+                    "start": {"toolUse": {"toolUseId": "t1",
+                                          "name": "grep"}}}}),
+            _event_stream_frame("contentBlockDelta", {
+                "contentBlockDelta": {
+                    "contentBlockIndex": 1,
+                    "delta": {"toolUse": {"input": "{\"pattern\":"}}}}),
+            _event_stream_frame("contentBlockDelta", {
+                "contentBlockDelta": {
+                    "contentBlockIndex": 1,
+                    "delta": {"toolUse": {"input": " \"x\"}"}}}}),
+            _event_stream_frame("contentBlockStop", {
+                "contentBlockStop": {"contentBlockIndex": 1}}),
+            _event_stream_frame("metadata", {
+                "metadata": {"usage": {"inputTokens": 7,
+                                       "outputTokens": 4}}}),
+        ])
+        chunks = []
+        out = prov._parse_stream(la._parse_event_stream(raw),
+                                 chunks.append)
+        self.assertEqual(out["text"], "hello")
+        self.assertEqual(chunks, ["hel", "lo"])
+        self.assertEqual(out["tool_calls"],
+                         [{"id": "t1", "name": "grep",
+                           "args": {"pattern": "x"}}])
+        self.assertEqual(out["usage"], {"input": 7, "output": 4})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
