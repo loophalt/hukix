@@ -10871,6 +10871,91 @@ def expand_memory_imports(text, base_dir, seen=None):
     return "\n".join(out)
 
 
+_FILE_MENTION = re.compile(r"@([A-Za-z0-9_./~][^\s\"'`]*)")
+
+
+def expand_file_mentions(ctx, text):
+    """Expand @path file mentions in a user prompt (issue #280).
+
+    A `@<path>` token that resolves to an existing file inside the
+    project root has that file's contents appended to the prompt in a
+    clearly delimited block, so the model sees exactly what the user
+    pinned without spending a tool step on read_file. The same size
+    (1 MB) and binary guards as read_file apply; a token that does
+    not resolve to a file is left untouched, so `@someone` mentions,
+    email-like text and `@decorator` in code samples keep working —
+    a token only counts as a path when it contains `/` or `.`. A
+    mention that escapes the project root, is binary, or is too large
+    is refused with a visible note and the prompt is still sent.
+    The expanded text is what lands in the transcript, so /export
+    shows what the model saw.
+    """
+    if not text:
+        return text
+    root = Path(ctx.root).resolve()
+    attached = []
+    seen = set()
+    notes = []
+
+    def _attach(match):
+        token = match.group(1).rstrip(".,;:!?)]")
+        if "/" not in token and "." not in token:
+            return match.group(0)
+        target = Path(token).resolve() if os.path.isabs(token) \
+            else (root / token).resolve()
+        if not _within_root(root, target):
+            notes.append("@%s was not attached: path escapes the "
+                         "project root." % token)
+            return match.group(0)
+        if not target.is_file():
+            return match.group(0)
+        if target in seen:
+            return match.group(0)
+        try:
+            size = target.stat().st_size
+        except OSError as e:
+            notes.append("@%s was not attached: cannot read (%s)."
+                         % (token, e))
+            return match.group(0)
+        if size > MAX_READ_FILE_BYTES:
+            notes.append("@%s was not attached: too large to attach "
+                         "(%d bytes; limit %d)."
+                         % (token, size, MAX_READ_FILE_BYTES))
+            return match.group(0)
+        try:
+            _actual, is_binary, utf8_valid = _inspect_read_file(
+                target, MAX_READ_FILE_BYTES)
+        except ToolError as e:
+            notes.append("@%s was not attached: %s" % (token, e))
+            return match.group(0)
+        if is_binary:
+            notes.append("@%s was not attached: binary file "
+                         "(%d bytes)." % (token, size))
+            return match.group(0)
+        try:
+            content = target.read_text(
+                encoding="utf-8" if utf8_valid else "latin-1")
+        except OSError as e:
+            notes.append("@%s was not attached: cannot read (%s)."
+                         % (token, e))
+            return match.group(0)
+        seen.add(target)
+        rel = target.relative_to(root)
+        attached.append((str(rel), content))
+        return match.group(0)
+
+    expanded = _FILE_MENTION.sub(_attach, text)
+    if not attached and not notes:
+        return expanded
+    parts = [expanded]
+    for rel, content in attached:
+        parts.append("\n<attached-file path=\"%s\">\n%s\n</attached-file>"
+                     % (rel, content))
+    for note in notes:
+        parts.append("\n(Note: %s)" % note)
+    return "\n".join(parts)
+
+
 def _session_dir():
     d = Path.home() / ".nexvora" / "sessions"
     d.mkdir(parents=True, exist_ok=True)
@@ -12580,6 +12665,15 @@ def parse_agent_mention(ctx, line):
     agents = getattr(ctx, "agents", None) or {}
     agent = agents.get(name)
     if agent is None:
+        # Issue #280: a leading @token that looks like a file path
+        # (@src/auth.py, @README.md) is a file mention, not a
+        # sub-agent mention — pass the line through so the file-mention
+        # expansion can attach it instead of erroring. A known agent
+        # name still wins over a same-shaped file (see above).
+        first = line.split(None, 1)[0] if line.split(None, 1) else ""
+        token = first[1:]
+        if "/" in token or "." in token:
+            return None, line, None
         known = ", ".join(sorted(agents)) or "(none)"
         return None, line, ("error: no sub-agent named %r — available: %s"
                             % (name, known))
@@ -15217,6 +15311,9 @@ def start_detached_run(ctx, task, provider_name=None, model=None,
     task = (task or "").strip()
     if not task:
         raise ToolError("a task is required for a detached run")
+    # Issue #280: @path file mentions attach the file inline, like a
+    # one-shot prompt (the record keeps the expanded task).
+    task = expand_file_mentions(ctx, task)
     provider = make_provider(provider_name, model)
     record = _create_run_record(ctx, task, provider, max_steps=max_steps)
     run_id = record["id"]
@@ -15919,8 +16016,10 @@ def main(argv=None):
         turn_stats = {"steps": 0, "usage": {"input": 0, "output": 0},
                       "cost_usd": 0.0}
         try:
+            # Issue #280: @path file mentions attach the file inline.
+            prompt = expand_file_mentions(ctx, " ".join(ns.prompt))
             final_text = agent_turn(
-                provider, ctx, messages, " ".join(ns.prompt),
+                provider, ctx, messages, prompt,
                 max_steps=max_steps, system=system,
                 stats=turn_stats,
                 max_budget_usd=max_budget_usd,
@@ -16053,6 +16152,8 @@ def main(argv=None):
             print(mention_error)
             continue
         ctx.agent = forced_agent
+        # Issue #280: @path file mentions attach the file inline.
+        line = expand_file_mentions(ctx, line)
         try:
             agent_turn(
                 session.provider, ctx, session.messages, line,
