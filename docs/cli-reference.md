@@ -284,6 +284,9 @@ also listed per provider in docs/providers.md.
 | `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
 | `LLAMACPP_BASE_URL` | `http://localhost:8080/v1` | Base URL of the llama.cpp server for the `llamacpp` preset (no API key needed). |
 | `VLLM_BASE_URL` | `http://localhost:8000/v1` | Base URL of the vLLM server for the `vllm` preset (no API key needed). |
+| `NEXVORA_EMBEDDING_BASE_URL` | `OPENAI_BASE_URL`, else OpenAI when `OPENAI_API_KEY` is set | OpenAI-compatible `/embeddings` endpoint for `build_index` / `semantic_search`; a local model server works and needs no key. |
+| `NEXVORA_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model for the semantic index; changing it re-embeds every file on the next `build_index`. |
+| `NEXVORA_EMBEDDING_API_KEY` | `OPENAI_API_KEY` | Key for the embedding endpoint when it differs from the chat provider's. |
 
 ## Project memory and `/init`
 
