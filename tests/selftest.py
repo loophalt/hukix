@@ -8454,6 +8454,42 @@ class TestReadmeSelftestCount(unittest.TestCase):
         self.assertEqual(int(match.group(1)), count)
 
 
+class TestContributing(unittest.TestCase):
+    # CONTRIBUTING.md and the issue/PR templates are the first thing a
+    # new contributor reads; if they drift from the repo they mislead
+    # instead of helping (issue #283).
+    def test_contributing_covers_setup_tests_and_pr_expectations(self):
+        text = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        for needle in ("pip install .",
+                       "python3 -m unittest tests.selftest",
+                       "stdlib", "CHANGELOG.md", "tests/selftest.py",
+                       "nexvora.py", "claim"):
+            self.assertIn(needle, text, needle)
+
+    def test_issue_templates_match_house_style(self):
+        templates = REPO_ROOT / ".github" / "ISSUE_TEMPLATE"
+        feature = (templates / "feature_request.md").read_text(
+            encoding="utf-8")
+        bug = (templates / "bug_report.md").read_text(encoding="utf-8")
+        for text in (feature, bug):
+            self.assertTrue(text.startswith("---\nname:"),
+                            "template needs YAML front matter")
+            self.assertIn("Context", text)
+        for needle in ("Scope", "Acceptance criteria"):
+            self.assertIn(needle, feature, needle)
+        self.assertIn("reproduc", bug.lower())
+
+    def test_pr_template_covers_summary_issue_and_tests(self):
+        text = (REPO_ROOT / ".github" / "pull_request_template.md").read_text(
+            encoding="utf-8")
+        for needle in ("Summary", "Linked issue", "Tests"):
+            self.assertIn(needle, text, needle)
+
+    def test_readme_links_contributing(self):
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("CONTRIBUTING.md", text)
+
+
 class TestCliReferenceSync(unittest.TestCase):
     # docs/cli-reference.md is the user-facing copy of the CLI surface;
     # if a flag, REPL command, config key or env var is added in code,

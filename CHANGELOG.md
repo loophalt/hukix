@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- CONTRIBUTING.md and GitHub issue/PR templates (fixes #283). The
+  repo had no contributor guide and `.github/` held only the CI
+  workflow, so a first-time contributor had to guess the setup, the
+  test command, and what a good issue or PR looks like. There is now
+  a `CONTRIBUTING.md` (clone + `pip install .`, the selftest command,
+  the stdlib-only rule, how issues are sized and claimed, PR
+  expectations including the README/docs sync selftests, and where
+  the code lives), bug and feature issue templates in the house style
+  (category prefix in the title, context, scope, acceptance criteria;
+  bugs ask for a reproduction), a pull-request template (summary,
+  linked issue, tests run), and a link to the guide from the README
+  Development section. 4 new selftests (741 total).
+
 - DeepSeek provider preset (fixes #277). `nexvora --provider deepseek`
   now resolves with only `DEEPSEEK_API_KEY` set, following the
   moonshot/groq/mistral pattern: `https://api.deepseek.com/v1` with
