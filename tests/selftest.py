@@ -11888,5 +11888,95 @@ class TestLspTool(unittest.TestCase):
         self.assertIn("helper.py:1:5", result)
 
 
+class TestSemanticSearch(unittest.TestCase):
+    """Semantic code search over a local embedding index (#26).
+
+    A fake embedding function (keyword counts) stands in for the
+    provider, so chunking, ranking and incremental refresh run with
+    no network and no API key.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+        self.embedded_texts = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, rel, content):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+
+    def _fake_embed(self, texts):
+        self.embedded_texts.extend(texts)
+        vectors = []
+        for text in texts:
+            low = text.lower()
+            vectors.append([float(low.count("auth")),
+                            float(low.count("database")),
+                            float(low.count("button")), 0.01])
+        return vectors
+
+    def test_chunking_line_ranges_and_overlap(self):
+        text = "\n".join("line %d" % i for i in range(1, 131))
+        chunks = la._chunk_lines(text, max_lines=60, overlap=10)
+        self.assertEqual([(s, e) for s, e, _t in chunks],
+                         [(1, 60), (51, 110), (101, 130)])
+        self.assertIn("line 60", chunks[1][2])  # overlap repeats it
+        self.assertEqual(la._chunk_lines(""), [])
+        self.assertEqual(la._chunk_lines("  \n\n"), [])
+
+    def test_build_then_search_ranks_by_meaning(self):
+        self._write("auth.py", "def login():\n    # auth auth auth\n")
+        self._write("db.py", "def query():\n    # database database\n")
+        self._write(".gitignore", "ignored.py\n")
+        self._write("ignored.py", "# auth auth auth auth auth\n")
+        out = la.tool_build_index(self.ctx, embed_fn=self._fake_embed)
+        self.assertIn("semantic index built", out)
+        self.assertTrue(
+            (self.root / ".nexvora" / "semantic-index.json").is_file())
+        result = la.tool_semantic_search(
+            self.ctx, "where is auth handled?", embed_fn=self._fake_embed)
+        self.assertTrue(result.startswith("auth.py:1-"), result)
+        self.assertNotIn("\nignored.py:", result)
+        self.assertIn("build_index", la.TOOL_FUNCS)
+        self.assertIn("semantic_search", la.READ_ONLY_TOOLS)
+        self.assertIn("build_index", la.WRITE_TOOLS)
+
+    def test_incremental_refresh_reembeds_only_changed_files(self):
+        self._write("a.py", "# auth\n")
+        self._write("b.py", "# database\n")
+        la.build_semantic_index(self.ctx, embed_fn=self._fake_embed)
+        self.assertEqual(len(self.embedded_texts), 2)
+        self.embedded_texts.clear()
+        stats = la.build_semantic_index(self.ctx, embed_fn=self._fake_embed)
+        self.assertEqual(self.embedded_texts, [])  # nothing changed
+        self.assertEqual(stats["reused"], 2)
+        self._write("b.py", "# button button\n")
+        stats = la.build_semantic_index(self.ctx, embed_fn=self._fake_embed)
+        self.assertEqual(len(self.embedded_texts), 1)  # only b.py
+        self.assertIn("button", self.embedded_texts[0])
+        self.assertEqual(stats["embedded"], 1)
+
+    def test_no_index_and_no_provider_degrade_clearly(self):
+        with patch.dict(os.environ, {}, clear=True):
+            out = la.tool_semantic_search(self.ctx, "auth?")
+            self.assertIn("no index", out)
+            self.assertIn("build_index", out)
+            out = la.tool_build_index(self.ctx)
+            self.assertIn("no embedding provider", out)
+            self.assertIn("NEXVORA_EMBEDDING_BASE_URL", out)
+        # With an index but no provider, search says so too.
+        self._write("a.py", "# auth\n")
+        la.build_semantic_index(self.ctx, embed_fn=self._fake_embed)
+        with patch.dict(os.environ, {}, clear=True):
+            out = la.tool_semantic_search(self.ctx, "auth?")
+            self.assertIn("no embedding provider", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

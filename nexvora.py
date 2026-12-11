@@ -57,6 +57,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+import math
 import mimetypes
 import os
 import queue
@@ -402,6 +403,35 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "File or directory to search, relative to the project root"},
         },
         "required": ["pattern"],
+    },
+    {
+        "name": "build_index",
+        "description": ("Build or incrementally refresh the semantic code index "
+                        "(.nexvora/semantic-index.json): chunks project files "
+                        "(respecting .gitignore), embeds only files whose "
+                        "content hash changed, and stores ranked-search data "
+                        "for semantic_search. Embeddings come from "
+                        "NEXVORA_EMBEDDING_BASE_URL / OPENAI_BASE_URL (any "
+                        "OpenAI-compatible /embeddings endpoint, local "
+                        "included) or OPENAI_API_KEY; without one it returns "
+                        "a clear 'no embedding provider' message."),
+        "properties": {},
+        "required": [],
+    },
+    {
+        "name": "semantic_search",
+        "description": ("Search the project by meaning over the local embedding "
+                        "index built by build_index: returns ranked "
+                        "file:start-end chunks for a natural-language query "
+                        "('where is authentication handled?'). Returns a "
+                        "clear 'no index' message when build_index has not "
+                        "run yet, and 'no embedding provider' when no "
+                        "embedding endpoint is configured."),
+        "properties": {
+            "query": {"type": "string", "description": "Natural-language query"},
+            "limit": {"type": "integer", "description": "Max chunks to return (default 8, max 50)"},
+        },
+        "required": ["query"],
     },
     {
         "name": "lsp",
@@ -2403,6 +2433,265 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
             lines = _cap_search_output(lines)
             return "\n".join(lines) or "(no matches)"
     return _search_code_fallback(ctx, rx, pattern_rx, base)
+
+
+
+# --------------------------------------------------------------------------
+# Semantic code search (issue #26): a local embedding index over the
+# project. build_index chunks project files (respecting .gitignore),
+# embeds them through an OpenAI-compatible /embeddings endpoint (the
+# configured provider's, or a local model server), and stores the index
+# under .nexvora/semantic-index.json. Refresh is incremental: a file
+# whose content hash is unchanged keeps its stored chunks and is not
+# re-embedded. semantic_search embeds the query and returns the chunks
+# ranked by cosine similarity. With no index or no embedding provider
+# both tools degrade to a clear one-line message instead of guessing.
+# --------------------------------------------------------------------------
+
+SEMANTIC_INDEX_REL = Path(".nexvora") / "semantic-index.json"
+SEMANTIC_CHUNK_LINES = 60
+SEMANTIC_CHUNK_OVERLAP = 10
+SEMANTIC_MAX_FILE_BYTES = 512 * 1024
+_SEMANTIC_SKIP_DIRS = _SKIP_DIRS | {".nexvora", ".hukix"}
+_NO_EMBEDDING_PROVIDER = (
+    "no embedding provider: set NEXVORA_EMBEDDING_BASE_URL to an "
+    "OpenAI-compatible /embeddings endpoint (a local model server "
+    "works), or set OPENAI_API_KEY (optionally with OPENAI_BASE_URL); "
+    "NEXVORA_EMBEDDING_MODEL picks the embedding model and "
+    "NEXVORA_EMBEDDING_API_KEY its key when it differs")
+
+
+def _chunk_lines(text, max_lines=SEMANTIC_CHUNK_LINES,
+                 overlap=SEMANTIC_CHUNK_OVERLAP):
+    """Split file text into (start_line, end_line, chunk_text) chunks.
+
+    1-based inclusive line ranges, ``max_lines`` lines per chunk with
+    ``overlap`` lines repeated into the next chunk so a definition cut
+    at a boundary still appears whole somewhere. Whitespace-only
+    chunks are dropped; an empty file yields no chunks.
+    """
+    lines = text.splitlines()
+    chunks = []
+    step = max(1, max_lines - overlap)
+    start = 0
+    while start < len(lines):
+        end = min(len(lines), start + max_lines)
+        chunk = "\n".join(lines[start:end])
+        if chunk.strip():
+            chunks.append((start + 1, end, chunk))
+        if end >= len(lines):
+            break
+        start += step
+    return chunks
+
+
+def _default_embedding_fn():
+    """An embed(texts) -> list-of-vectors callable, or None.
+
+    Endpoint resolution: NEXVORA_EMBEDDING_BASE_URL, then
+    OPENAI_BASE_URL, then OpenAI itself when OPENAI_API_KEY is set.
+    The key is NEXVORA_EMBEDDING_API_KEY or OPENAI_API_KEY; a local
+    endpoint needs none, so a placeholder fills the header. The
+    callable carries a ``model`` attribute naming the embedding model,
+    which the index records so a model change forces a re-embed.
+    """
+    base_url = (os.environ.get("NEXVORA_EMBEDDING_BASE_URL")
+                or os.environ.get("OPENAI_BASE_URL") or "").rstrip("/")
+    key = (os.environ.get("NEXVORA_EMBEDDING_API_KEY")
+           or os.environ.get("OPENAI_API_KEY") or "")
+    if not base_url and key:
+        base_url = "https://api.openai.com/v1"
+    if not base_url:
+        return None
+    model = (os.environ.get("NEXVORA_EMBEDDING_MODEL")
+             or "text-embedding-3-small")
+
+    def embed(texts):
+        vectors = []
+        for i in range(0, len(texts), 64):
+            batch = texts[i:i + 64]
+            data = _http_json(
+                base_url + "/embeddings",
+                {"model": model, "input": batch},
+                {"Authorization": "Bearer " + (key or "local")})
+            rows = sorted(data.get("data") or [],
+                          key=lambda r: r.get("index", 0))
+            if len(rows) != len(batch):
+                raise ToolError(
+                    "embedding provider returned %d vectors for %d inputs"
+                    % (len(rows), len(batch)))
+            vectors.extend(r.get("embedding") or [] for r in rows)
+        return vectors
+
+    embed.model = model
+    return embed
+
+
+def _load_semantic_index(ctx):
+    """The stored index dict, or None when absent/unreadable."""
+    try:
+        data = json.loads((Path(ctx.root) / SEMANTIC_INDEX_REL).read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(
+        data.get("files"), dict) else None
+
+
+def _semantic_project_files(ctx):
+    """[(rel_posix, text)] for indexable project files, sorted.
+
+    Respects .gitignore and the skip dirs (plus the state dirs, so the
+    index never indexes itself); binary, oversized and symlink-escaping
+    files are skipped, like grep.
+    """
+    rules = _gitignore_rules(ctx.root)
+    out = []
+    for dirpath, dirnames, filenames in os.walk(ctx.root):
+        rel_dir = Path(dirpath).relative_to(ctx.root)
+        keep = []
+        for d in sorted(dirnames):
+            if d in _SEMANTIC_SKIP_DIRS:
+                continue
+            rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if _is_ignored(rel, True, rules):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for fn in sorted(filenames):
+            f = Path(dirpath) / fn
+            if not _within_root(ctx.root, f.resolve()):
+                continue
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            if _is_ignored(rel, False, rules):
+                continue
+            try:
+                if f.stat().st_size > SEMANTIC_MAX_FILE_BYTES:
+                    continue
+                text = f.read_text(encoding="utf-8", errors="strict")
+            except (OSError, UnicodeDecodeError):
+                continue
+            out.append((rel, text))
+    out.sort()
+    return out
+
+
+def build_semantic_index(ctx, embed_fn=None):
+    """Build/refresh the index; returns a stats dict.
+
+    Only files whose content hash changed since the stored index (or
+    whose embedding model changed) are re-embedded; unchanged files
+    keep their stored chunks verbatim. ``embed_fn`` is injectable so
+    selftests run with a fake embedding function and no network.
+    """
+    if embed_fn is None:
+        embed_fn = _default_embedding_fn()
+    if embed_fn is None:
+        raise ToolError(_NO_EMBEDDING_PROVIDER)
+    model = getattr(embed_fn, "model", None)
+    old = _load_semantic_index(ctx) or {}
+    old_files = old.get("files") or {}
+    if old.get("model") != model:
+        old_files = {}
+    files = {}
+    pending = []  # (rel, chunk dicts awaiting vectors, texts)
+    reused = 0
+    for rel, text in _semantic_project_files(ctx):
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        previous = old_files.get(rel) or {}
+        if previous.get("hash") == digest and previous.get("chunks"):
+            files[rel] = previous
+            reused += 1
+            continue
+        chunks = [{"start": start, "end": end, "text": chunk}
+                  for start, end, chunk in _chunk_lines(text)]
+        files[rel] = {"hash": digest, "chunks": chunks}
+        if chunks:
+            pending.append((rel, chunks))
+    embedded = 0
+    if pending:
+        texts = [c["text"] for _rel, chunks in pending for c in chunks]
+        vectors = embed_fn(texts)
+        if len(vectors) != len(texts):
+            raise ToolError(
+                "embedding provider returned %d vectors for %d chunks"
+                % (len(vectors), len(texts)))
+        pos = 0
+        for _rel, chunks in pending:
+            for chunk in chunks:
+                chunk["vector"] = [float(v) for v in vectors[pos]]
+                pos += 1
+        embedded = len(pending)
+    index = {"version": 1, "model": model, "files": files}
+    path = Path(ctx.root) / SEMANTIC_INDEX_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(index), encoding="utf-8")
+    tmp.replace(path)
+    return {"files": len(files), "reused": reused, "embedded": embedded,
+            "chunks": sum(len(f["chunks"]) for f in files.values()),
+            "path": SEMANTIC_INDEX_REL.as_posix()}
+
+
+def tool_build_index(ctx, embed_fn=None):
+    try:
+        stats = build_semantic_index(ctx, embed_fn=embed_fn)
+    except ToolError as e:
+        if str(e) == _NO_EMBEDDING_PROVIDER:
+            return _NO_EMBEDDING_PROVIDER
+        raise
+    return ("semantic index built at %s: %d files, %d chunks "
+            "(%d files re-embedded, %d unchanged and reused)"
+            % (stats["path"], stats["files"], stats["chunks"],
+               stats["embedded"], stats["reused"]))
+
+
+def _cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(
+        sum(y * y for y in b))
+    return dot / norm if norm else 0.0
+
+
+def tool_semantic_search(ctx, query, limit=8, embed_fn=None):
+    if not isinstance(query, str) or not query.strip():
+        raise ToolError("semantic_search needs a non-empty query")
+    try:
+        limit = max(1, min(50, int(limit)))
+    except (TypeError, ValueError):
+        raise ToolError("semantic_search limit must be an integer")
+    index = _load_semantic_index(ctx)
+    if index is None:
+        return ("no index: run build_index first to embed this project "
+                "into %s, then semantic_search can rank chunks by meaning"
+                % SEMANTIC_INDEX_REL.as_posix())
+    if embed_fn is None:
+        embed_fn = _default_embedding_fn()
+    if embed_fn is None:
+        return _NO_EMBEDDING_PROVIDER
+    vectors = embed_fn([query])
+    if not vectors:
+        raise ToolError("embedding provider returned no vector for the query")
+    query_vector = [float(v) for v in vectors[0]]
+    scored = []
+    for rel, entry in (index.get("files") or {}).items():
+        for chunk in entry.get("chunks") or []:
+            vector = chunk.get("vector") or []
+            if len(vector) != len(query_vector):
+                continue
+            scored.append((_cosine(query_vector, vector), rel, chunk))
+    if not scored:
+        return ("no index chunks match the embedding model — run "
+                "build_index to refresh %s" % SEMANTIC_INDEX_REL.as_posix())
+    scored.sort(key=lambda item: (-item[0], item[1], item[2]["start"]))
+    out = []
+    for score, rel, chunk in scored[:limit]:
+        snippet = "\n".join(
+            "    " + line for line in
+            chunk.get("text", "").splitlines()[:6])[:600]
+        out.append("%s:%d-%d (score %.3f)\n%s"
+                   % (rel, chunk["start"], chunk["end"], score, snippet))
+    return "\n\n".join(out)
 
 
 # --------------------------------------------------------------------------
@@ -5637,6 +5926,8 @@ TOOL_FUNCS = {
     "list_files": tool_list_files,
     "grep": tool_grep,
     "search_code": tool_search_code,
+    "build_index": tool_build_index,
+    "semantic_search": tool_semantic_search,
     "lsp": tool_lsp,
     "run_shell": tool_run_shell,
     "task_output": tool_task_output,
@@ -5665,6 +5956,7 @@ TOOL_FUNCS = {
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
+               "build_index",
                "remove_automation"}
 
 # The read-only tool surface (issue #61): tools that inspect without
@@ -5676,7 +5968,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "list_files", "grep",
-    "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
+    "search_code", "semantic_search", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
 })
 
