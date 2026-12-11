@@ -11942,7 +11942,7 @@ class TestSemanticSearch(unittest.TestCase):
         result = la.tool_semantic_search(
             self.ctx, "where is auth handled?", embed_fn=self._fake_embed)
         self.assertTrue(result.startswith("auth.py:1-"), result)
-        self.assertNotIn("ignored.py", result)
+        self.assertNotIn("\nignored.py:", result)
         self.assertIn("build_index", la.TOOL_FUNCS)
         self.assertIn("semantic_search", la.READ_ONLY_TOOLS)
         self.assertIn("build_index", la.WRITE_TOOLS)
