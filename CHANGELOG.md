@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `repo_digest` remote mode hardened (follow-up to #300): the
+  GitHub API size is checked before downloading, so an oversized
+  repo is refused without a clone; a missing or private repo now
+  fails with a clear "not found or private" message instead of a
+  raw git error (and git can no longer block on a credential
+  prompt); a `/tree/<branch>/<subdir>` URL whose subdir escapes
+  the clone (`../../etc`, encoded or via symlink) or whose branch
+  would reach git as an option is refused; and remote digests
+  honour `--no-network` like the other outbound tools. The API
+  check is unauthenticated and token-free, and the post-clone
+  byte cap still applies when the size is unknown. 4 new
+  selftests (769 total).
 - New read-only `repo_digest` tool: packs a project directory (or one
   subdirectory, optionally glob-filtered) into a single prompt-ready
   text digest — summary with file count, bytes and estimated tokens,

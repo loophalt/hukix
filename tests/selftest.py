@@ -491,6 +491,48 @@ class ToolTest(unittest.TestCase):
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    def test_repo_digest_remote_rejects_escaping_subdir_and_branch(self):
+        for url in ("https://github.com/o/r/tree/main/../../etc",
+                    "https://github.com/o/r/tree/main/%2e%2e/%2e%2e/etc",
+                    "https://github.com/o/r/tree/--upload-pack=touch",
+                    "https://github.com/../r"):
+            out = la.run_tool(self.ctx, "repo_digest", {"url": url})
+            self.assertTrue(
+                "escapes" in out or "invalid" in out,
+                "%s -> %s" % (url, out))
+
+    def test_repo_digest_remote_oversized_refused_before_download(self):
+        with patch.object(la, "_digest_github_repo_size_kb",
+                          return_value=10 ** 9) as size, \
+                patch.object(la.subprocess, "run") as run:
+            out = la.run_tool(
+                self.ctx, "repo_digest",
+                {"url": "https://github.com/big/repo"})
+        size.assert_called_once_with("big", "repo")
+        run.assert_not_called()
+        self.assertIn("refused before download", out)
+
+    def test_repo_digest_remote_404_is_clear(self):
+        error = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/nope", 404, "Not Found",
+            hdrs=None, fp=None)
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=error):
+            out = la.run_tool(
+                self.ctx, "repo_digest",
+                {"url": "https://github.com/o/nope"})
+        self.assertIn("not found or private", out)
+
+    def test_repo_digest_remote_refused_in_no_network_mode(self):
+        ctx = la.Context(self.root, auto_yes=True, no_network=True,
+                         print_fn=lambda s: None)
+        with patch.object(la, "_digest_github_repo_size_kb") as size:
+            out = la.run_tool(
+                ctx, "repo_digest",
+                {"url": "https://github.com/o/r"})
+        size.assert_not_called()
+        self.assertIn("--no-network", out)
+
     def test_shell_declined_without_approval(self):
         answers = iter(["n"])
         ctx = la.Context(self.root, auto_yes=False,
