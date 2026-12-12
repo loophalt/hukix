@@ -39,6 +39,7 @@ Usage:
   hukix --output-format json "..."         # same as --json
   hukix --output-format stream-json "..."  # one-shot; NDJSON events as they happen
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
+  hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -398,6 +399,26 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "Directory relative to the project root"},
             "pattern": {"type": "string", "description": "Glob pattern matched against project-relative paths, e.g. src/**/*.py"},
             "max_chars": {"type": "integer", "description": "Character budget for file contents (default 60000)"},
+        },
+        "required": [],
+    },
+    {
+        "name": "repo_wiki",
+        "description": ("Build the repo wiki (issue #299): index the tree, manifests, "
+                        "entry points and per-directory summaries, cached under "
+                        ".hukix/wiki/ keyed by git HEAD, and generate an overview "
+                        "plus one page per top-level module. Steering in "
+                        ".hukix/wiki.json excludes paths and forces top-level "
+                        "pages. Action 'ask' answers a question over the index, "
+                        "citing real file paths (and lines for symbols); an answer "
+                        "with no matching source is labelled inference. Action "
+                        "'status' reports whether the cached index matches the "
+                        "current HEAD."),
+        "properties": {
+            "action": {"type": "string", "enum": ["build", "ask", "status"],
+                       "description": "What to do (default build)"},
+            "question": {"type": "string", "description": "Question for action 'ask'"},
+            "path": {"type": "string", "description": "Directory relative to the project root"},
         },
         "required": [],
     },
@@ -2272,6 +2293,514 @@ def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None):
         lines.append("=" * 60)
         lines.append(text.rstrip("\n"))
     return "\n".join(lines)
+
+
+# repo_wiki (issue #299): generated module docs with source-cited Q&A.
+# Index once (tree + manifests + entry points + per-directory
+# summaries), cache it under .hukix/wiki/ keyed by git HEAD, generate
+# an overview plus one page per top-level module, and answer questions
+# over the index with citations to real file paths. Steering lives in
+# .hukix/wiki.json: {"exclude": [...globs...], "top_level": [...paths...]}.
+_WIKI_DIR = ".hukix/wiki"
+_WIKI_STEERING_FILE = ".hukix/wiki.json"
+_WIKI_INDEX_FILE = ".hukix/wiki/index.json"
+_WIKI_MANIFEST_FILES = ("pyproject.toml", "package.json",
+                        "requirements.txt", "Cargo.toml", "go.mod")
+_WIKI_ENTRY_NAMES = {"main.py", "cli.py", "app.py", "run.py",
+                     "__main__.py", "index.js", "index.ts", "main.go",
+                     "main.rs"}
+_WIKI_TEXT_SUFFIXES = (".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs",
+                       ".rb", ".java", ".md", ".txt", ".toml", ".json",
+                       ".yaml", ".yml", ".sh", ".html", ".css")
+
+
+def _wiki_head(root):
+    """The cache key: git HEAD when this is a repo, else a hash of the
+    file list, so the index regenerates only when the code moves."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    digest = hashlib.sha1()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames
+                             if d not in _SKIP_DIRS and d != ".hukix")
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            try:
+                digest.update(str(p.relative_to(root)).encode())
+                digest.update(str(p.stat().st_size).encode())
+            except OSError:
+                continue
+    return "nogit-" + digest.hexdigest()
+
+
+def _wiki_load_steering(root):
+    """Steering from .hukix/wiki.json; missing or malformed means
+    defaults (a bad steering file must not break the build)."""
+    steering = {"exclude": [], "top_level": []}
+    try:
+        raw = (root / _WIKI_STEERING_FILE).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return steering
+    if not isinstance(data, dict):
+        return steering
+    for key in ("exclude", "top_level"):
+        value = data.get(key)
+        if isinstance(value, list):
+            steering[key] = [str(v) for v in value]
+    return steering
+
+
+def _wiki_excluded(rel, excludes):
+    """True when a glob matches the path, its parent directory, or a
+    directory prefix of it (so "tests" excludes tests/foo.py too)."""
+    parts = rel.split("/")
+    for pat in excludes:
+        if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel, pat + "/*"):
+            return True
+        for i in range(1, len(parts)):
+            if fnmatch.fnmatch("/".join(parts[:i]), pat):
+                return True
+    return False
+
+
+def _wiki_list_files(root, excludes):
+    """Project files for the index: like list_files (gitignore-aware,
+    noise dirs skipped, symlinks escaping the root dropped), minus
+    steering excludes and the .hukix cache itself."""
+    rules = _gitignore_rules(root)
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
+        keep = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS or d == ".hukix":
+                continue
+            rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if _is_ignored(rel, True, rules) or _wiki_excluded(rel, excludes):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for fn in sorted(filenames):
+            f = Path(dirpath) / fn
+            if not _within_root(root, f.resolve()):
+                continue
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            if _is_ignored(rel, False, rules) or _wiki_excluded(rel, excludes):
+                continue
+            name = fn.lower()
+            if (name in _DIGEST_SECRET_NAMES or name.startswith(".env.")
+                    or name.endswith(_DIGEST_SECRET_SUFFIXES)):
+                continue
+            out.append(rel)
+    out.sort()
+    return out
+
+
+def _wiki_py_symbols(text):
+    """(docstring first line, [(name, kind, line)]) for a Python file:
+    top-level defs/classes only, so a module page can name its API."""
+    doc = ""
+    match = re.search(r'^\s*(?:"""|\'\'\')(.*?)(?:"""|\'\'\')',
+                      text, re.S | re.M)
+    if match:
+        doc = match.group(1).strip().splitlines()[0].strip() if match.group(1).strip() else ""
+    symbols = []
+    for m in re.finditer(r"^(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)",
+                         text, re.M):
+        symbols.append((m.group(2), m.group(1),
+                        text.count("\n", 0, m.start()) + 1))
+    return doc, symbols[:20]
+
+
+def _wiki_manifests(root, files):
+    """Name + dependencies for each recognised manifest present."""
+    manifests = {}
+    for rel in files:
+        if rel not in _WIKI_MANIFEST_FILES:
+            continue
+        try:
+            text = (root / rel).read_text(encoding="utf-8",
+                                          errors="replace")
+        except OSError:
+            continue
+        info = {}
+        if rel == "package.json":
+            try:
+                data = json.loads(text)
+                info["name"] = data.get("name")
+                deps = data.get("dependencies") or {}
+                info["dependencies"] = sorted(deps)[:30]
+            except ValueError:
+                continue
+        elif rel == "requirements.txt":
+            info["dependencies"] = sorted(
+                ln.split("#")[0].strip().split("=")[0].strip()
+                for ln in text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#"))[:30]
+        else:
+            name = re.search(r'^\s*name\s*=\s*"([^"]+)"', text, re.M)
+            if name:
+                info["name"] = name.group(1)
+            deps = []
+            block = re.search(r"dependencies\s*=\s*\[(.*?)\]", text, re.S)
+            if block:
+                deps = re.findall(r'"([A-Za-z0-9_.-]+)(?:[>=<!~ ][^"]*)?"',
+                                  block.group(1))
+            info["dependencies"] = sorted(set(deps))[:30]
+        manifests[rel] = info
+    return manifests
+
+
+def _wiki_entry_points(root, files, manifests):
+    """Files a newcomer runs first: conventional entry names, README,
+    pyproject [project.scripts] targets, and __main__ guards."""
+    entries = []
+    for rel in files:
+        base = rel.rsplit("/", 1)[-1]
+        if base in _WIKI_ENTRY_NAMES or base.lower() == "readme.md":
+            entries.append((rel, "conventional entry point"))
+    for rel, info in manifests.items():
+        if rel != "pyproject.toml":
+            continue
+        try:
+            text = (root / rel).read_text(encoding="utf-8",
+                                          errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*\"([A-Za-z0-9_.]+):",
+                             text, re.M):
+            target = m.group(2).replace(".", "/") + ".py"
+            if target in files:
+                entries.append((target, "console script %s" % m.group(1)))
+    for rel in files:
+        if not rel.endswith(".py") or rel in [e[0] for e in entries]:
+            continue
+        try:
+            text = (root / rel).read_text(encoding="utf-8",
+                                          errors="replace")
+        except OSError:
+            continue
+        if '__name__ == "__main__"' in text or "__name__ == '__main__'" in text:
+            entries.append((rel, "has a __main__ guard"))
+    seen = set()
+    out = []
+    for rel, why in entries:
+        if rel not in seen:
+            seen.add(rel)
+            out.append({"path": rel, "why": why})
+    return out
+
+
+_WIKI_CODE_SUFFIXES = (".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs",
+                       ".rb", ".java", ".sh", ".html", ".css")
+
+
+def _wiki_top_level(rel, forced):
+    """Top-level module name for a file: its first path component, or
+    the file stem for a top-level code file. Non-code top-level files
+    (README, LICENSE, manifests) share the "root" page instead of
+    each getting a module of their own. Forced steering paths win."""
+    for forced_path in forced:
+        forced_path = forced_path.strip("/")
+        if rel == forced_path or rel.startswith(forced_path + "/"):
+            return forced_path.replace("/", "_")
+    first = rel.split("/")[0]
+    if "/" not in rel:
+        if rel.endswith(_WIKI_CODE_SUFFIXES):
+            return Path(rel).stem
+        return "root"
+    return first
+
+
+def _wiki_build_index(root):
+    """The index: tree, manifests, entry points, per-directory
+    summaries, top-level modules and the import graph between them."""
+    steering = _wiki_load_steering(root)
+    head = _wiki_head(root)
+    files = _wiki_list_files(root, steering["exclude"])
+    manifests = _wiki_manifests(root, files)
+    entries = _wiki_entry_points(root, files, manifests)
+    dirs = {}
+    modules = {}
+    edges = set()
+    py_files = [f for f in files if f.endswith(".py")]
+    for rel in files:
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else "."
+        summary = dirs.setdefault(parent, {"files": [], "symbols": [],
+                                           "doc": ""})
+        summary["files"].append(rel)
+        if rel.endswith(".py"):
+            try:
+                text = (root / rel).read_text(encoding="utf-8",
+                                              errors="replace")
+            except OSError:
+                continue
+            doc, symbols = _wiki_py_symbols(text)
+            if doc and not summary["doc"]:
+                summary["doc"] = doc
+            for name, kind, line in symbols:
+                summary["symbols"].append(
+                    {"name": name, "kind": kind, "path": rel, "line": line})
+            for m in re.finditer(
+                    r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import|import\s+([A-Za-z_][\w.]*))",
+                    text, re.M):
+                imported = (m.group(1) or m.group(2)).split(".")[0]
+                src = _wiki_top_level(rel, steering["top_level"])
+                dst = None
+                for other in py_files:
+                    if (other.split("/")[0] == imported
+                            or Path(other).stem == imported):
+                        dst = _wiki_top_level(other, steering["top_level"])
+                        break
+                if dst and dst != src:
+                    edges.add((src, dst))
+    for rel in files:
+        name = _wiki_top_level(rel, steering["top_level"])
+        mod = modules.setdefault(name, {"files": [], "dirs": []})
+        mod["files"].append(rel)
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else "."
+        if parent not in mod["dirs"]:
+            mod["dirs"].append(parent)
+    for summary in dirs.values():
+        summary["files"] = summary["files"][:40]
+        summary["symbols"] = summary["symbols"][:20]
+    for mod in modules.values():
+        mod["files"] = mod["files"][:60]
+        mod["dirs"] = sorted(mod["dirs"])[:20]
+    return {"head": head,
+            "steering": steering,
+            "files": files,
+            "manifests": manifests,
+            "entry_points": entries,
+            "dirs": dirs,
+            "modules": modules,
+            "edges": sorted(edges)}
+
+
+def _wiki_cache_path(root):
+    return root / _WIKI_INDEX_FILE
+
+
+def _wiki_load_index(root, force=False):
+    """Cached index when the HEAD (and steering) still match, else a
+    fresh build saved to the cache."""
+    steering = _wiki_load_steering(root)
+    head = _wiki_head(root)
+    cache = _wiki_cache_path(root)
+    if not force:
+        try:
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            if (isinstance(data, dict) and data.get("head") == head
+                    and data.get("steering") == steering):
+                return data["index"], True
+        except (OSError, ValueError, KeyError):
+            pass
+    index = _wiki_build_index(root)
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"head": head, "steering": steering,
+                                     "index": index}, indent=1),
+                         encoding="utf-8")
+    except OSError:
+        pass
+    return index, False
+
+
+def _wiki_render_overview(index):
+    lines = ["# Repository overview", ""]
+    lines.append("Generated by `hukix wiki` from git HEAD `%s`."
+                 % index["head"][:12])
+    lines.append("")
+    stack = []
+    for rel, info in sorted(index["manifests"].items()):
+        name = info.get("name") or rel
+        deps = info.get("dependencies") or []
+        stack.append("- **%s** (`%s`)%s" % (
+            name, rel, (": " + ", ".join(deps)) if deps else ""))
+    lines.append("## Stack")
+    lines.extend(stack or ["- (no recognised manifest found)"])
+    lines.append("")
+    lines.append("## Entry points")
+    for entry in index["entry_points"]:
+        lines.append("- `%s` — %s" % (entry["path"], entry["why"]))
+    if not index["entry_points"]:
+        lines.append("- (none found)")
+    lines.append("")
+    lines.append("## Modules")
+    for name in sorted(index["modules"]):
+        mod = index["modules"][name]
+        lines.append("- [%s](modules/%s.md) — %d file(s)"
+                     % (name, name, len(mod["files"])))
+    lines.append("")
+    lines.append("## Architecture")
+    if index["edges"]:
+        lines.append("```mermaid")
+        lines.append("flowchart LR")
+        for src, dst in index["edges"]:
+            lines.append("    %s --> %s" % (src, dst))
+        lines.append("```")
+        lines.append("")
+    lines.append("Module relationships (import graph between top-level "
+                 "modules):")
+    if index["edges"]:
+        for src, dst in index["edges"]:
+            lines.append("- `%s` imports `%s`" % (src, dst))
+    else:
+        lines.append("- (no imports between top-level modules found)")
+    lines.append("")
+    lines.append("## Files")
+    lines.append("%d files indexed." % len(index["files"]))
+    return "\n".join(lines) + "\n"
+
+
+def _wiki_render_module_page(name, mod, index):
+    lines = ["# Module `%s`" % name, ""]
+    lines.append("Files: %d." % len(mod["files"]))
+    lines.append("")
+    for parent in mod["dirs"]:
+        summary = index["dirs"].get(parent)
+        if not summary:
+            continue
+        lines.append("## `%s`" % parent)
+        if summary["doc"]:
+            lines.append("")
+            lines.append(summary["doc"])
+        if summary["symbols"]:
+            lines.append("")
+            lines.append("Symbols:")
+            for sym in summary["symbols"]:
+                lines.append("- `%s` (%s) — `%s:%d`"
+                             % (sym["name"], sym["kind"], sym["path"],
+                                sym["line"]))
+        lines.append("")
+        lines.append("Files:")
+        for rel in summary["files"]:
+            if rel in mod["files"]:
+                lines.append("- `%s`" % rel)
+        lines.append("")
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _wiki_write_pages(root, index):
+    """Write overview.md plus one page per top-level module; stale
+    module pages (e.g. newly excluded) are removed first."""
+    wiki_dir = root / _WIKI_DIR
+    modules_dir = wiki_dir / "modules"
+    wiki_dir.mkdir(parents=True, exist_ok=True)
+    modules_dir.mkdir(parents=True, exist_ok=True)
+    for old in modules_dir.glob("*.md"):
+        old.unlink()
+    written = []
+    overview = wiki_dir / "overview.md"
+    overview.write_text(_wiki_render_overview(index), encoding="utf-8")
+    written.append(overview.relative_to(root).as_posix())
+    for name in sorted(index["modules"]):
+        page = modules_dir / ("%s.md" % name)
+        page.write_text(_wiki_render_module_page(name, index["modules"][name],
+                                                index), encoding="utf-8")
+        written.append(page.relative_to(root).as_posix())
+    return written
+
+
+def _wiki_answer(index, question):
+    """Grounded Q&A: score indexed files/dirs by word overlap with the
+    question and cite the best matches as real paths (with line
+    numbers for symbols). No match at all is labelled inference,
+    never dressed up with a citation."""
+    words = {w for w in re.findall(r"[A-Za-z0-9_]+", question.lower())
+             if len(w) > 2}
+    if not words:
+        raise ToolError("ask needs a question with searchable words")
+    scored = []
+    for rel in index["files"]:
+        hay = set(re.findall(r"[A-Za-z0-9_]+", rel.lower()))
+        score = len(words & hay)
+        if score:
+            scored.append((score, rel, None))
+    for parent, summary in index["dirs"].items():
+        hay = set(re.findall(r"[A-Za-z0-9_]+",
+                             (parent + " " + summary.get("doc", "")).lower()))
+        score = len(words & hay)
+        if score:
+            scored.append((score, parent, None))
+        for sym in summary.get("symbols", []):
+            if sym["name"].lower() in words:
+                scored.append((score + 2, sym["path"], sym["line"]))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    seen = []
+    for score, rel, line in scored:
+        key = (rel, line)
+        if key not in seen:
+            seen.append(key)
+        if len(seen) >= 3:
+            break
+    if not seen:
+        return ("No source in the wiki index matches that question "
+                "(inference — no citation: nothing in the indexed files "
+                "mentions %s)."
+                % ", ".join(sorted(words)))
+    lines = ["Based on the wiki index:"]
+    for rel, line in seen:
+        if line is not None:
+            lines.append("- `%s:%d`" % (rel, line))
+        else:
+            lines.append("- `%s`" % rel)
+    lines.append("")
+    lines.append("Relevant sources are listed above; read them for the "
+                 "full answer.")
+    return "\n".join(lines)
+
+
+def tool_repo_wiki(ctx, action="build", question=None, path="."):
+    """Build the repo wiki (index + generated pages) or answer a
+    question over the cached index, citing real file paths.
+
+    action "build": index (cached by git HEAD) and write
+    .hukix/wiki/overview.md plus .hukix/wiki/modules/<module>.md.
+    action "ask": answer `question` from the index with citations;
+    an answer with no matching source is labelled inference.
+    action "status": report the cached HEAD against the current HEAD.
+    """
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+    if action == "status":
+        head = _wiki_head(base)
+        cache = _wiki_cache_path(base)
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            cached_head = cached.get("head")
+        except (OSError, ValueError):
+            cached_head = None
+        if cached_head == head:
+            return "wiki index is current (HEAD %s)" % head[:12]
+        if cached_head:
+            return ("wiki index is stale: cached HEAD %s, current HEAD %s "
+                    "— run repo_wiki build to regenerate"
+                    % (cached_head[:12], head[:12]))
+        return "no wiki index cached yet — run repo_wiki build"
+    if action == "ask":
+        if not question:
+            raise ToolError("ask needs a question")
+        index, _ = _wiki_load_index(base)
+        return _wiki_answer(index, question)
+    if action != "build":
+        raise ToolError("unknown repo_wiki action: %s "
+                        "(build, ask, status)" % action)
+    index, cached = _wiki_load_index(base)
+    written = _wiki_write_pages(base, index)
+    return ("wiki %s from HEAD %s: %d files indexed, %d module page(s) "
+            "written:\n%s"
+            % ("reused cached index" if cached else "built index",
+               index["head"][:12], len(index["files"]),
+               len(index["modules"]), "\n".join("  " + w for w in written)))
 
 
 def _check_grep_pattern(pattern):
@@ -6074,6 +6603,7 @@ TOOL_FUNCS = {
     "remember": tool_remember,
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
+    "repo_wiki": tool_repo_wiki,
     "grep": tool_grep,
     "search_code": tool_search_code,
     "lsp": tool_lsp,
@@ -6104,7 +6634,7 @@ TOOL_FUNCS = {
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
-               "remove_automation"}
+               "remove_automation", "repo_wiki"}
 
 # The read-only tool surface (issue #61): tools that inspect without
 # changing the project, the session, or the outside world. Deliberately
@@ -14291,6 +14821,22 @@ def run_doctor_command(cwd, print_fn=print):
     return EXIT_DOCTOR_FAILED if doctor_failed(checks) else EXIT_OK
 
 
+def run_wiki_command(action, question, cwd, print_fn=print):
+    """`hukix wiki`: the repo_wiki tool without starting a session.
+
+    Exit 0 when the action succeeds; 2 for a usage error.
+    """
+    ctx = Context(cwd, print_fn=lambda *a: None)
+    try:
+        out = tool_repo_wiki(ctx, action=action, question=question,
+                             path=".")
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    print_fn(out)
+    return EXIT_OK
+
+
 # --------------------------------------------------------------------------
 # Interactive REPL commands
 # --------------------------------------------------------------------------
@@ -15054,6 +15600,25 @@ def _build_doctor_parser():
     doctor_ap.add_argument("--cwd", default=".",
                            help="project root (default: current directory)")
     return doctor_ap
+
+
+def _build_wiki_parser():
+    wiki_ap = argparse.ArgumentParser(
+        prog="hukix wiki",
+        description="Generate the repo wiki (issue #299): index the tree, "
+                    "manifests, entry points and per-directory summaries, "
+                    "cached under .hukix/wiki/ keyed by git HEAD, and write "
+                    "an overview plus one page per top-level module. "
+                    "Steering in .hukix/wiki.json excludes paths and "
+                    "forces top-level pages.")
+    wiki_ap.add_argument("action", nargs="?", default="build",
+                         choices=("build", "ask", "status"),
+                         help="build (default), ask, or status")
+    wiki_ap.add_argument("question", nargs="?", default=None,
+                         help="question for action 'ask'")
+    wiki_ap.add_argument("--cwd", default=".",
+                         help="project root (default: current directory)")
+    return wiki_ap
 
 
 def _add_mcp_add_options(parser):
@@ -16178,6 +16743,14 @@ def main(argv=None):
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)
+    if args[:1] == ["wiki"]:
+        wiki_ns = _build_wiki_parser().parse_args(args[1:])
+        if wiki_ns.action == "ask" and not wiki_ns.question:
+            print("error: `hukix wiki ask` needs a question",
+                  file=sys.stderr)
+            return 2
+        return run_wiki_command(wiki_ns.action, wiki_ns.question,
+                                wiki_ns.cwd)
     if args[:1] == ["plugins"]:
         if len(args) < 2:
             _build_plugins_parser().print_help()

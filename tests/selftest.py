@@ -557,6 +557,118 @@ class ToolTest(unittest.TestCase):
                           la.run_tool(self.ctx, "read_file", {"path": "leak.txt"}))
 
 
+class TestRepoWiki(unittest.TestCase):
+    """repo_wiki (issue #299): index + generated pages + cited Q&A."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        # Fixture repo: two top-level modules, one with an import edge,
+        # one to be excluded by steering.
+        (self.root / "core").mkdir()
+        (self.root / "core" / "__init__.py").write_text(
+            '"""Core engine."""\n\n\ndef run_task(name):\n    """Run one task."""\n    return name\n')
+        (self.root / "core" / "worker.py").write_text(
+            "from helpers import format_name\n\n\ndef do_work(name):\n"
+            "    return format_name(name)\n")
+        (self.root / "helpers.py").write_text(
+            '"""Small helpers."""\n\n\ndef format_name(name):\n'
+            '    """Format a name."""\n    return name.strip()\n')
+        (self.root / "secret_notes").mkdir()
+        (self.root / "secret_notes" / "draft.md").write_text("# draft\n")
+        (self.root / "README.md").write_text("# Demo\n")
+        (self.root / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\nversion = "0.1.0"\n')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_build_writes_overview_and_module_pages(self):
+        out = la.run_tool(self.ctx, "repo_wiki", {"action": "build"})
+        self.assertIn("wiki built index", out)
+        overview = self.root / ".hukix" / "wiki" / "overview.md"
+        self.assertTrue(overview.is_file())
+        text = overview.read_text(encoding="utf-8")
+        self.assertIn("# Repository overview", text)
+        self.assertIn("core", text)
+        self.assertIn("helpers", text)
+        self.assertIn("README.md", text)  # entry point
+        self.assertIn("demo", text)  # manifest name
+        self.assertIn("core --> helpers", text)  # import-graph diagram
+        for name in ("core", "helpers"):
+            page = self.root / ".hukix" / "wiki" / "modules" / (name + ".md")
+            self.assertTrue(page.is_file(), name)
+            self.assertIn("core" if name == "core" else "format_name",
+                          page.read_text(encoding="utf-8"))
+        core_page = (self.root / ".hukix" / "wiki" / "modules"
+                     / "core.md").read_text(encoding="utf-8")
+        self.assertIn("run_task", core_page)
+        self.assertIn("core/__init__.py:4", core_page)
+
+    def test_ask_cites_real_paths_and_labels_inference(self):
+        la.run_tool(self.ctx, "repo_wiki", {"action": "build"})
+        answer = la.run_tool(self.ctx, "repo_wiki",
+                             {"action": "ask",
+                              "question": "where is format_name defined?"})
+        self.assertIn("helpers.py", answer)
+        for cited in re.findall(r"`([^`:`]+)(?::\d+)?`", answer):
+            self.assertTrue((self.root / cited).exists(),
+                            "citation must point at a real path: %s" % cited)
+        no_match = la.run_tool(self.ctx, "repo_wiki",
+                               {"action": "ask",
+                                "question": "how do zqxj quarks work?"})
+        self.assertIn("inference", no_match)
+        self.assertNotIn("helpers.py", no_match)
+
+    def test_steering_exclude_is_honoured(self):
+        (self.root / ".hukix").mkdir(exist_ok=True)
+        (self.root / ".hukix" / "wiki.json").write_text(
+            json.dumps({"exclude": ["secret_notes"]}), encoding="utf-8")
+        out = la.run_tool(self.ctx, "repo_wiki", {"action": "build"})
+        self.assertNotIn("secret_notes", out)
+        self.assertFalse((self.root / ".hukix" / "wiki" / "modules"
+                          / "secret_notes.md").exists())
+        overview = (self.root / ".hukix" / "wiki"
+                    / "overview.md").read_text(encoding="utf-8")
+        self.assertNotIn("secret_notes", overview)
+
+    def test_status_reports_stale_cache(self):
+        self.assertIn("no wiki index cached yet",
+                      la.run_tool(self.ctx, "repo_wiki", {"action": "status"}))
+        la.run_tool(self.ctx, "repo_wiki", {"action": "build"})
+        self.assertIn("is current",
+                      la.run_tool(self.ctx, "repo_wiki", {"action": "status"}))
+
+    @unittest.skipUnless(shutil.which("git"), "git is required for the HEAD test")
+    def test_cache_invalidates_on_head_change(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.test"],
+                       cwd=self.root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"],
+                       cwd=self.root, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "first"], cwd=self.root,
+                       check=True)
+        first = la.run_tool(self.ctx, "repo_wiki", {"action": "build"})
+        self.assertIn("wiki built index", first)
+        second = la.run_tool(self.ctx, "repo_wiki", {"action": "build"})
+        self.assertIn("reused cached index", second)
+        (self.root / "core" / "extra.py").write_text(
+            '"""Extra module."""\n\n\ndef extra_fn():\n    return 1\n')
+        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "-qm", "second"], cwd=self.root,
+                       check=True)
+        third = la.run_tool(self.ctx, "repo_wiki", {"action": "build"})
+        self.assertIn("wiki built index", third)
+        self.assertNotIn("reused cached index", third)
+        core_page = (self.root / ".hukix" / "wiki" / "modules"
+                     / "core.md").read_text(encoding="utf-8")
+        self.assertIn("extra_fn", core_page)
+        self.assertIn("is current",
+                      la.run_tool(self.ctx, "repo_wiki", {"action": "status"}))
+
+
 class TestPermissionRules(unittest.TestCase):
     """Fine-grained approval rules from .hukix/permissions.json (#6)."""
 
