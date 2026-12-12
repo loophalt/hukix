@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- New read-only `setup_manual` tool (fixes #298): derives a per-OS
+  setup runbook from the repo's own evidence files only (README,
+  CONTRIBUTING, manifests, Dockerfile, `.env.example`, lockfiles) —
+  licence, runtimes with versions and their source file, package
+  manager from the lockfile, databases/services from compose images
+  and declared dependencies, required env var names (values are
+  never read into the output), and ordered setup steps for the
+  current OS (brew/winget installers, `npm ci`/`pip install -r`,
+  compose services, env-file copy, declared dev/test scripts).
+  Commands documented in README/CONTRIBUTING are quoted with
+  secrets redacted; anything the files do not say is reported as
+  unknown instead of guessed, and nothing is written or run.
+  Pattern learned from gitmanual (MIT); implementation is Hukix's
+  own. 5 new selftests (770 total).
 - New read-only `repo_digest` tool: packs a project directory (or one
   subdirectory, optionally glob-filtered) into a single prompt-ready
   text digest — summary with file count, bytes and estimated tokens,

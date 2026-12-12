@@ -405,6 +405,22 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "setup_manual",
+        "description": ("Derive a per-OS setup runbook for a project from its own evidence "
+                        "files only (README, CONTRIBUTING, manifests, Dockerfile, "
+                        ".env.example, lockfiles): licence, runtimes with versions, "
+                        "package manager, databases/services, required env var NAMES "
+                        "(never values), and ordered setup steps for the current OS. "
+                        "Every command comes from the repo's files or a well-known "
+                        "installer; anything the files do not say is reported as "
+                        "unknown instead of guessed. Read-only: writes nothing and "
+                        "runs nothing. Use it before running an unfamiliar project."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: the root)"},
+        },
+        "required": [],
+    },
+    {
         "name": "grep",
         "description": "Search the project for a regular expression. Returns matching lines as path:line: text, capped at 200 matches.",
         "properties": {
@@ -2359,6 +2375,375 @@ def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None, url=None):
         lines.append("=" * 60)
         lines.append(text.rstrip("\n"))
     return "\n".join(lines)
+
+# --------------------------------------------------------------------------
+# Setup manual (issue #298)
+#
+# Derive a per-OS runbook from the repo's own evidence files only:
+# README, CONTRIBUTING, the manifests, Dockerfile, .env.example and
+# lockfiles. A missing step beats a wrong one — every command below
+# either comes from those files or is a well-known installer /
+# package-manager command for a runtime the files declare, and
+# anything the files do not say is reported as unknown. Read-only:
+# it never writes setup.sh/setup.ps1 and never reads .env itself;
+# env var values from .env.example are dropped, only names survive.
+# --------------------------------------------------------------------------
+
+_SETUP_EVIDENCE_FILES = (
+    "README.md", "CONTRIBUTING.md", "package.json", "pyproject.toml",
+    "Cargo.toml", "go.mod", "Gemfile", "composer.json", "Dockerfile",
+    "docker-compose.yml", "docker-compose.yaml", ".env.example",
+    ".env.sample", "requirements.txt", "Pipfile", "LICENSE",
+    "LICENSE.md", "LICENSE.txt", ".nvmrc", ".node-version",
+    ".python-version", ".ruby-version", "rust-toolchain.toml",
+    "runtime.txt", "Makefile",
+)
+_SETUP_LOCKFILES = (
+    ("package-lock.json", "npm"), ("yarn.lock", "yarn"),
+    ("pnpm-lock.yaml", "pnpm"), ("bun.lockb", "bun"),
+    ("bun.lock", "bun"), ("uv.lock", "uv"),
+    ("poetry.lock", "poetry"), ("Pipfile.lock", "pipenv"),
+    ("Cargo.lock", "cargo"), ("go.sum", "go modules"),
+    ("Gemfile.lock", "bundler"), ("composer.lock", "composer"),
+)
+_SETUP_SERVICE_IMAGES = (
+    "postgres", "mysql", "mariadb", "redis", "mongo", "rabbitmq",
+    "elasticsearch", "opensearch", "kafka", "memcached", "minio",
+)
+_SETUP_SERVICE_DEPS = (
+    ("pg", "PostgreSQL"), ("psycopg", "PostgreSQL"),
+    ("psycopg2", "PostgreSQL"), ("mysql2", "MySQL"),
+    ("pymysql", "MySQL"), ("redis", "Redis"),
+    ("mongoose", "MongoDB"), ("pymongo", "MongoDB"),
+    ("sqlite3", "SQLite"), ("better-sqlite3", "SQLite"),
+)
+
+
+def _setup_read(root, name):
+    return _init_read_text(root / name, limit=262144)
+
+
+def _setup_os_name(os_name=None):
+    if os_name:
+        return os_name
+    if sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
+def _setup_installer_step(os_name, runtime, version):
+    """Well-known installer command for a declared runtime, or None.
+
+    Only the major version the repo declares is pinned, and only
+    where the installer actually offers versioned packages; on
+    Linux the distro is unknown, so no package command is guessed.
+    """
+    major = None
+    if version:
+        match = re.search(r"(\d+)", version)
+        if match:
+            major = match.group(1)
+    if os_name == "macos":
+        if runtime == "Node.js":
+            return "brew install node%s" % (("@%s" % major) if major else "")
+        if runtime == "Python":
+            minor = re.search(r"(\d+\.\d+)", version or "")
+            return "brew install python%s" % (
+                ("@%s" % minor.group(1)) if minor else "")
+        if runtime == "Go":
+            return "brew install go"
+        if runtime == "Ruby":
+            return "brew install ruby"
+        if runtime == "PHP":
+            return "brew install php"
+        if runtime == "Rust":
+            return "rustup toolchain install stable"
+    if os_name == "windows":
+        winget = {"Node.js": "OpenJS.NodeJS", "Python": "Python.Python.3",
+                  "Go": "GoLang.Go", "Ruby": "RubyInstallerTeam.Ruby",
+                  "PHP": "PHP.PHP"}
+        if runtime in winget:
+            return "winget install %s" % winget[runtime]
+        if runtime == "Rust":
+            return "winget install Rustlang.Rustup"
+    return None
+
+
+def tool_setup_manual(ctx, path=".", os_name=None):
+    """Derive a setup runbook from the repo's own files (#298)."""
+    root = _resolve(ctx, path)
+    if not root.is_dir():
+        raise ToolError("setup_manual needs a directory: %s" % path)
+    os_label = _setup_os_name(os_name)
+    evidence = [name for name in _SETUP_EVIDENCE_FILES
+                if (root / name).is_file()]
+    lockfiles = [(name, mgr) for name, mgr in _SETUP_LOCKFILES
+                 if (root / name).is_file()]
+    evidence += [name for name, _mgr in lockfiles]
+
+    pkg = {}
+    if (root / "package.json").is_file():
+        try:
+            pkg = json.loads(_setup_read(root, "package.json")) or {}
+        except ValueError:
+            pkg = {}
+    pyproject = _setup_read(root, "pyproject.toml")
+    cargo = _setup_read(root, "Cargo.toml")
+    go_mod = _setup_read(root, "go.mod")
+    gemfile = _setup_read(root, "Gemfile")
+    composer = {}
+    if (root / "composer.json").is_file():
+        try:
+            composer = json.loads(
+                _setup_read(root, "composer.json")) or {}
+        except ValueError:
+            composer = {}
+
+    # Runtimes, each with the file that declares it.
+    runtimes = []  # (name, version-or-None, source)
+    engines = pkg.get("engines") or {}
+    if pkg or (root / ".nvmrc").is_file() \
+            or (root / ".node-version").is_file():
+        version = engines.get("node")
+        source = "package.json engines"
+        if not version:
+            for name in (".nvmrc", ".node-version"):
+                text = _setup_read(root, name).strip()
+                if text:
+                    version, source = text.splitlines()[0], name
+                    break
+        runtimes.append(("Node.js", version, source if version
+                         else "package.json"))
+    if pyproject or (root / "requirements.txt").is_file() \
+            or (root / "Pipfile").is_file() \
+            or (root / ".python-version").is_file():
+        version = None
+        source = "pyproject.toml"
+        match = re.search(r"requires-python\s*=\s*[\"']([^\"']+)",
+                          pyproject)
+        if match:
+            version = match.group(1)
+        else:
+            text = _setup_read(root, ".python-version").strip()
+            if text:
+                version, source = text.splitlines()[0], ".python-version"
+            else:
+                text = _setup_read(root, "runtime.txt").strip()
+                match = re.search(r"python-([\d.]+)", text)
+                if match:
+                    version, source = match.group(1), "runtime.txt"
+        runtimes.append(("Python", version, source))
+    if cargo or (root / "rust-toolchain.toml").is_file():
+        match = re.search(r"channel\s*=\s*[\"']([^\"']+)",
+                          _setup_read(root, "rust-toolchain.toml"))
+        if match:
+            runtimes.append(("Rust", match.group(1),
+                             "rust-toolchain.toml"))
+        else:
+            match = re.search(r"rust-version\s*=\s*[\"']([^\"']+)", cargo)
+            runtimes.append(("Rust", match.group(1) if match else None,
+                             "Cargo.toml"))
+    if go_mod:
+        match = re.search(r"^go\s+([\d.]+)", go_mod, re.MULTILINE)
+        runtimes.append(("Go", match.group(1) if match else None,
+                         "go.mod"))
+    if gemfile or (root / ".ruby-version").is_file():
+        match = re.search(r"^\s*ruby\s+[\"']([^\"']+)", gemfile,
+                          re.MULTILINE)
+        version = match.group(1) if match else None
+        source = "Gemfile"
+        if not version:
+            text = _setup_read(root, ".ruby-version").strip()
+            if text:
+                version, source = text.splitlines()[0], ".ruby-version"
+        runtimes.append(("Ruby", version, source))
+    if composer:
+        php = (composer.get("require") or {}).get("php")
+        runtimes.append(("PHP", php, "composer.json"))
+
+    # Licence: manifest field first, then the LICENSE file's head.
+    licence = pkg.get("license") or composer.get("license")
+    if isinstance(licence, dict):
+        licence = licence.get("type")
+    if not licence:
+        match = re.search(r"license\s*=\s*(?:\{[^}]*text\s*=\s*)?"
+                          r"[\"']([^\"']+)", pyproject)
+        licence = match.group(1) if match else None
+    if not licence:
+        for name in ("LICENSE", "LICENSE.md", "LICENSE.txt"):
+            text = _setup_read(root, name).strip()
+            if text:
+                licence = text.splitlines()[0].strip().lstrip("# ").strip()
+                break
+
+    # Env var NAMES only — values are never carried into the output.
+    env_names = []
+    env_source = None
+    for name in (".env.example", ".env.sample"):
+        if not (root / name).is_file():
+            continue
+        env_source = name
+        for line in _setup_read(root, name).splitlines():
+            match = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)"
+                             r"\s*=", line)
+            if match and match.group(1) not in env_names:
+                env_names.append(match.group(1))
+        break
+
+    # Databases/services: compose images and declared dependencies.
+    services = []
+    compose_name = None
+    for name in ("docker-compose.yml", "docker-compose.yaml"):
+        if (root / name).is_file():
+            compose_name = name
+            for image in re.findall(r"^\s*image:\s*[\"']?([^\s\"']+)",
+                                    _setup_read(root, name),
+                                    re.MULTILINE):
+                base = image.rsplit("/", 1)[-1].split(":")[0].lower()
+                if any(base.startswith(s) for s in _SETUP_SERVICE_IMAGES):
+                    label = "%s (docker-compose image %s)" % (base, image)
+                    if label not in services:
+                        services.append(label)
+            break
+    deps = set()
+    for field in ("dependencies", "devDependencies"):
+        deps.update((pkg.get(field) or {}).keys())
+    deps.update(re.findall(r"[\"']([A-Za-z0-9_.-]+)[\"']\s*[:=<>~!]",
+                           pyproject))
+    for dep, label in _SETUP_SERVICE_DEPS:
+        if dep in deps and not any(s.startswith(label.lower())
+                                   for s in services):
+            services.append("%s (dependency %s)" % (label, dep))
+
+    # Ordered steps: installers, services, env, dependencies, run.
+    steps = []
+    for name, version, _source in runtimes:
+        cmd = _setup_installer_step(os_label, name, version)
+        if cmd:
+            steps.append("Install %s%s: `%s`"
+                         % (name, (" %s" % version) if version else "", cmd))
+        elif version:
+            steps.append("Install %s %s (no installer command derived "
+                         "for %s — use your usual package manager)"
+                         % (name, version, os_label))
+    if compose_name and services:
+        steps.append("Start the declared services: "
+                     "`docker compose up -d` (from %s)" % compose_name)
+    if env_source:
+        copy_cmd = "copy" if os_label == "windows" else "cp"
+        steps.append("Create your env file: `%s %s .env`, then fill in "
+                     "%s" % (copy_cmd, env_source,
+                             ", ".join(env_names) or "the listed names"))
+    managers = [mgr for _name, mgr in lockfiles]
+    if "npm" in managers:
+        steps.append("Install dependencies: `npm ci` "
+                     "(package-lock.json present)")
+    elif "yarn" in managers:
+        steps.append("Install dependencies: "
+                     "`yarn install --frozen-lockfile`")
+    elif "pnpm" in managers:
+        steps.append("Install dependencies: "
+                     "`pnpm install --frozen-lockfile`")
+    elif "bun" in managers:
+        steps.append("Install dependencies: `bun install`")
+    elif pkg:
+        steps.append("Install dependencies: `npm install` "
+                     "(package.json, no lockfile)")
+    if "uv" in managers:
+        steps.append("Install dependencies: `uv sync` (uv.lock present)")
+    elif "poetry" in managers:
+        steps.append("Install dependencies: `poetry install`")
+    elif "pipenv" in managers:
+        steps.append("Install dependencies: `pipenv install`")
+    elif (root / "requirements.txt").is_file():
+        steps.append("Install dependencies: "
+                     "`pip install -r requirements.txt`")
+    elif pyproject:
+        steps.append("Install dependencies: `pip install .` "
+                     "(pyproject.toml, no lockfile)")
+    if cargo:
+        steps.append("Build: `cargo build` (Cargo.toml)")
+    if go_mod:
+        steps.append("Fetch modules: `go mod download` (go.mod)")
+    if gemfile:
+        steps.append("Install dependencies: `bundle install` (Gemfile)")
+    if composer:
+        steps.append("Install dependencies: `composer install` "
+                     "(composer.json)")
+    scripts = pkg.get("scripts") or {}
+    for script in ("dev", "start"):
+        if script in scripts:
+            steps.append("Run it: `npm run %s` (package.json script)"
+                         % script)
+            break
+    if "test" in scripts:
+        steps.append("Run the tests: `npm test` (package.json script)")
+
+    # Commands the repo itself documents, quoted and redacted.
+    documented = []
+    for name in ("README.md", "CONTRIBUTING.md"):
+        text = _setup_read(root, name)
+        for block in re.findall(
+                r"```(?:bash|sh|shell|console|zsh)\n(.*?)```",
+                text, re.DOTALL):
+            for line in block.splitlines():
+                line = line.strip().lstrip("$ ").strip()
+                if line and not line.startswith("#") \
+                        and line not in documented:
+                    documented.append(_redact_secrets(line))
+    documented = documented[:20]
+
+    unknowns = []
+    if not licence:
+        unknowns.append("licence (no LICENSE file or manifest field)")
+    unknowns.append("maintained/popularity signals (local files only; "
+                    "not checked online)")
+    if not runtimes:
+        unknowns.append("runtime (no manifest declares one)")
+    if not any(s.startswith("Run it") for s in steps) and not documented:
+        unknowns.append("run command (no start/dev script and no "
+                        "documented command found)")
+
+    lines = ["Setup manual for %s (OS: %s)" % (path, os_label),
+             "Evidence read: %s" % (", ".join(evidence) or "none"),
+             "Licence: %s" % (licence or "unknown"),
+             ""]
+    lines.append("Runtimes:")
+    if runtimes:
+        for name, version, source in runtimes:
+            lines.append("  - %s%s (from %s)"
+                         % (name, (" %s" % version) if version else "",
+                            source))
+    else:
+        lines.append("  - unknown — no manifest declares a runtime")
+    lines.append("Package manager: %s"
+                 % (", ".join(managers) if managers else "unknown"))
+    lines.append("Databases/services: %s"
+                 % ("; ".join(services) if services else "none declared"))
+    lines.append("Required env vars (names only, from %s): %s"
+                 % (env_source or "no .env.example",
+                    ", ".join(env_names) or "none declared"))
+    lines.append("")
+    lines.append("Setup steps for %s:" % os_label)
+    if steps:
+        for i, step in enumerate(steps, 1):
+            lines.append("  %d. %s" % (i, step))
+    else:
+        lines.append("  - none derived; the evidence files declare "
+                     "no installable stack")
+    if documented:
+        lines.append("")
+        lines.append("Documented commands (quoted from README/"
+                     "CONTRIBUTING, secrets redacted):")
+        lines.extend("  - `%s`" % cmd for cmd in documented)
+    lines.append("")
+    lines.append("Unknowns: %s" % "; ".join(unknowns))
+    lines.append("Read-only: nothing was written and no command was "
+                 "run; run the steps through run_shell approval.")
+    return "\n".join(lines)
+
 
 
 def _check_grep_pattern(pattern):
@@ -6161,6 +6546,7 @@ TOOL_FUNCS = {
     "remember": tool_remember,
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
+    "setup_manual": tool_setup_manual,
     "grep": tool_grep,
     "search_code": tool_search_code,
     "lsp": tool_lsp,
@@ -6201,7 +6587,8 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # built-in explore/plan roles are restricted to exactly this set, and
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
-    "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "grep",
+    "read_file", "read_many_files", "view_image", "list_files", "repo_digest",
+    "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
 })
