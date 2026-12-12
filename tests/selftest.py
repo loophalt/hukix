@@ -8488,6 +8488,40 @@ class TestDeepseekProvider(unittest.TestCase):
         self.assertEqual(prov.name, "deepseek")
 
 
+class TestXaiProvider(unittest.TestCase):
+    def test_make_provider_xai(self):
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ["XAI_API_KEY"] = "k"
+            prov = la.make_provider("xai")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://api.x.ai/v1")
+        self.assertEqual(prov.model, "grok-4.7")
+        self.assertEqual(prov.name, "xai")
+
+    def test_make_provider_xai_no_key(self):
+        saved = dict(os.environ)
+        real_connector_key = la._connector_key
+        try:
+            os.environ.pop("XAI_API_KEY", None)
+            # Stub the connector fallback so a local connector config
+            # cannot supply a key and mask the missing-key error.
+            la._connector_key = lambda credential_name: None
+            with self.assertRaisesRegex(la.ToolError,
+                                        "XAI_API_KEY is not set"):
+                la.make_provider("xai")
+        finally:
+            la._connector_key = real_connector_key
+            os.environ.clear()
+            os.environ.update(saved)
+
+
 class TestLocalProviderPresets(unittest.TestCase):
     # Issue #32: lmstudio / llamacpp / vllm / ollama presets. No
     # network: env is patched and urlopen / list_local_models stubbed.
@@ -8706,6 +8740,7 @@ class TestProviderGuides(unittest.TestCase):
                        "nvidia/nemotron-3-ultra-550b-a55b:free"),
         "mistral": ("MISTRAL_API_KEY", "codestral-latest"),
         "deepseek": ("DEEPSEEK_API_KEY", "deepseek-chat"),
+        "xai": ("XAI_API_KEY", "grok-4.7"),
         "ollama": (None, "qwen2.5-coder"),
         "lmstudio": (None, "local-model"),
         "llamacpp": (None, "local-model"),

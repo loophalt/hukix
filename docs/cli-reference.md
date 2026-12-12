@@ -293,6 +293,7 @@ also listed per provider in docs/providers.md.
 | `OPENROUTER_API_KEY` | — | API key for the `openrouter` provider. |
 | `MISTRAL_API_KEY` | — | API key for the `mistral` provider. |
 | `DEEPSEEK_API_KEY` | — | API key for the `deepseek` provider. |
+| `XAI_API_KEY` | — | API key for the `xai` (Grok) provider. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` preset (no API key needed). |
 | `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
 | `LLAMACPP_BASE_URL` | `http://localhost:8080/v1` | Base URL of the llama.cpp server for the `llamacpp` preset (no API key needed). |

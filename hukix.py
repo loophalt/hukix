@@ -9899,6 +9899,17 @@ def make_provider(provider_name=None, model=None):
                               "https://api.deepseek.com/v1")
         prov.name = "deepseek"
         return prov
+    if provider_name == "xai":
+        # xAI (Grok) — an OpenAI-compatible API on its own host.
+        key = os.environ.get("XAI_API_KEY")
+        if not key:
+            key = _connector_key("custom.xai")
+        if not key:
+            raise ToolError("XAI_API_KEY is not set")
+        prov = OpenAIProvider(key, model or _model_env() or "grok-4.7",
+                              "https://api.x.ai/v1")
+        prov.name = "xai"
+        return prov
     if provider_name in LOCAL_PROVIDER_PRESETS:
         # Local runtime preset — no API key exists or is needed, so a
         # dummy key (the preset name) fills the Authorization header
@@ -13584,7 +13595,8 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
 
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
-                    "moonshot", "groq", "openrouter", "mistral", "deepseek"}
+                    "moonshot", "groq", "openrouter", "mistral", "deepseek",
+                    "xai"}
 
 
 def _config_value_summary(value):
@@ -14582,6 +14594,7 @@ PROVIDER_KEY_ENVS = {
     "openrouter": ("OPENROUTER_API_KEY",),
     "mistral": ("MISTRAL_API_KEY",),
     "deepseek": ("DEEPSEEK_API_KEY",),
+    "xai": ("XAI_API_KEY",),
     "ollama": (),
     "lmstudio": (),
     "llamacpp": (),

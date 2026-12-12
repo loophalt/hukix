@@ -25,6 +25,7 @@ back to this guide.
 | `openrouter` | `OPENROUTER_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b:free` | Model-dependent | Model-dependent |
 | `mistral` | `MISTRAL_API_KEY` | `codestral-latest` | Model-dependent | Model-dependent |
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat` | Model-dependent | Model-dependent |
+| `xai` | `XAI_API_KEY` | `grok-4.7` | Model-dependent | Model-dependent |
 | `ollama` | none (local) | `qwen2.5-coder` | Model-dependent | No |
 | `lmstudio` | none (local) | `local-model` (loaded model) | Model-dependent | No |
 | `llamacpp` | none (local) | `local-model` (loaded model) | Model-dependent | No |
@@ -454,6 +455,32 @@ Troubleshooting:
 - **Model not found:** HTTP 404 — check the name against the models
   your account can list (`deepseek-chat`, `deepseek-reasoner`), and
   check `HUKIX_MODEL` for leftovers.
+
+## xAI (Grok)
+
+- **Get a key:** create one in the xAI console (https://console.x.ai).
+- **Configure:**
+
+  ```bash
+  export XAI_API_KEY=...
+  hukix --provider xai          # never auto-detected
+  ```
+
+- **Endpoint / default model:** `https://api.x.ai/v1`
+  (OpenAI-compatible), default model `grok-4.7`. xAI's models page
+  (https://docs.grok.com/developers/models) lists `grok-4.7` and says
+  to use it for code. Other listed IDs such as `grok-4.6` can be
+  passed with `--model`.
+- **Tool calling / vision:** Hukix sends tool definitions in the
+  OpenAI function-calling format; whether calls and image input work
+  depends on the Grok model you pick, so check the model's listed
+  capabilities.
+- **Troubleshooting:**
+  - **Auth:** `XAI_API_KEY is not set`, or HTTP 401 for a rejected key.
+    `--provider xai` is required; auto-detection never picks xAI.
+  - **Rate limit:** HTTP 429 is retried with backoff.
+  - **Model not found:** HTTP 404 — check the name against the models
+    your account can list, and check `HUKIX_MODEL` for leftovers.
 
 ## Local presets (no key): Ollama, LM Studio, llama.cpp, vLLM
 
