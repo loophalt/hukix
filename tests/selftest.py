@@ -446,6 +446,57 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "repo_digest", {"max_chars": 10})
         self.assertIn("at least 1000", out)
 
+    def test_repo_diagram_from_fixture_import_graph(self):
+        # Issue #297: a fixture repo with known imports must produce
+        # exactly the expected nodes/edges, and no invented node.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "app/main.py",
+                     "content": "from lib import helpers\nimport config\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "app/views.py",
+                     "content": "import lib.helpers\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "lib/helpers.py", "content": "import config\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "lib/browser.js", "content": "// no imports\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "web/index.js",
+                     "content": "import util from '../lib/browser.js';\n"
+                                "import React from 'react';\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "config.py", "content": ""})
+        out = la.run_tool(self.ctx, "repo_diagram", {})
+        self.assertIn("```mermaid", out)
+        self.assertIn("flowchart TD", out)
+        self.assertIn("- app (2 files)", out)
+        self.assertIn("- config.py (1 file)", out)
+        self.assertIn("- lib (2 files)", out)
+        self.assertIn("- web (1 file)", out)
+        # Node ids are assigned in sorted component order:
+        # app=c0, config=c1, lib=c2, web=c3.
+        self.assertIn("c0 --> c1", out)  # app -> config
+        self.assertIn("c0 --> c2", out)  # app -> lib
+        self.assertIn("c2 --> c1", out)  # lib -> config
+        self.assertIn("c3 --> c2", out)  # web -> lib
+        self.assertIn('click c0 href "app"', out)
+        self.assertIn('click c1 href "config.py"', out)
+        self.assertNotIn("react", out)  # bare specifier: external, not a node
+        self.assertNotIn("nonexistent", out)
+        self.assertIn("repo_diagram", la.READ_ONLY_TOOLS)
+
+    def test_repo_diagram_cap_and_errors(self):
+        for i in range(5):
+            la.run_tool(self.ctx, "write_file",
+                        {"path": "d%d/mod.py" % i, "content": ""})
+        out = la.run_tool(self.ctx, "repo_diagram", {"max_components": 2})
+        self.assertEqual(
+            len([ln for ln in out.splitlines() if ln.startswith("- ")]), 2)
+        self.assertIn("3 more components omitted (cap 2)", out)
+        out = la.run_tool(self.ctx, "repo_diagram", {"max_components": 0})
+        self.assertIn("at least 1", out)
+        out = la.run_tool(self.ctx, "repo_diagram", {"path": "nope"})
+        self.assertIn("not a directory", out)
+
     def test_shell_declined_without_approval(self):
         answers = iter(["n"])
         ctx = la.Context(self.root, auto_yes=False,

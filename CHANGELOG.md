@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- New read-only `repo_diagram` tool (fixes #297): draws a Mermaid
+  architecture diagram from the repo's real import graph — Python
+  imports via `ast`, JS/TS import/require edges via a scan — grouped
+  by top-level directory and capped at 34 components. Every node
+  links to a real file/directory path, validated against the tree
+  before rendering so no path is ever invented, and the Mermaid
+  source is compiled deterministically (new `hukix_diagram` module)
+  so it pastes into any Mermaid renderer unchanged. 2 new selftests.
 - New read-only `repo_digest` tool: packs a project directory (or one
   subdirectory, optionally glob-filtered) into a single prompt-ready
   text digest — summary with file count, bytes and estimated tokens,

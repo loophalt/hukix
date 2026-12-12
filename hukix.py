@@ -80,6 +80,13 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+try:
+    # Sibling module for the repo_diagram tool (issue #297); kept
+    # separate so the import-graph compiler stays independently testable.
+    import hukix_diagram as _diagram
+except ImportError:  # hukix.py copied without its sibling module
+    _diagram = None
+
 VERSION = "0.10.7"
 
 # Exit codes for one-shot mode (see docs/cli-reference.md). Exit 0 only
@@ -398,6 +405,24 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "Directory relative to the project root"},
             "pattern": {"type": "string", "description": "Glob pattern matched against project-relative paths, e.g. src/**/*.py"},
             "max_chars": {"type": "integer", "description": "Character budget for file contents (default 60000)"},
+        },
+        "required": [],
+    },
+    {
+        "name": "repo_diagram",
+        "description": ("Draw a Mermaid architecture diagram of a project directory from "
+                        "its real import graph: Python imports (ast) and JS/TS "
+                        "import/require edges, grouped by top-level directory and "
+                        "capped at max_components components (default 34). Every node "
+                        "links to a real file or directory path in the tree — paths are "
+                        "validated before rendering, so no node is ever invented — and "
+                        "the diagram is compiled deterministically, so paste it into "
+                        "any Mermaid renderer unchanged. Returns the Mermaid source "
+                        "plus the component list; add only a short explanation around "
+                        "it, never write diagram syntax yourself."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root"},
+            "max_components": {"type": "integer", "description": "Maximum components in the diagram (default 34)"},
         },
         "required": [],
     },
@@ -2271,6 +2296,58 @@ def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None):
         lines.append("FILE: %s" % rel)
         lines.append("=" * 60)
         lines.append(text.rstrip("\n"))
+    return "\n".join(lines)
+
+
+def tool_repo_diagram(ctx, path=".", max_components=34):
+    """Draw a Mermaid architecture diagram from the repo's import graph.
+
+    The graph is built from the real tree (hukix_diagram): Python
+    imports via ``ast``, JS/TS import/require edges via a regex scan,
+    grouped by top-level directory and capped at ``max_components``
+    components. Every node path is validated against the tree before
+    rendering, so no node is ever invented, and the Mermaid source is
+    compiled deterministically — the model only explains the result,
+    it never writes diagram syntax.
+    """
+    if _diagram is None:
+        raise ToolError("repo_diagram is unavailable: the hukix_diagram "
+                        "module is missing next to hukix.py")
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+    try:
+        cap = int(max_components) if max_components is not None else 34
+    except (TypeError, ValueError):
+        raise ToolError("max_components must be an integer")
+    if cap < 1:
+        raise ToolError("max_components must be at least 1")
+    rel = base.relative_to(ctx.root).as_posix()
+    graph, mermaid = _diagram.diagram(ctx.root, rel, cap)
+    components = graph["components"]
+    lines = [
+        "Mermaid architecture diagram for %s" % (path or "."),
+        "%d components, %d import edges"
+        % (len(components), len(graph["edges"])),
+        "",
+        "```mermaid",
+        mermaid,
+        "```",
+        "",
+        "Components:",
+    ]
+    for name in sorted(components):
+        comp = components[name]
+        n = len(comp["files"])
+        lines.append("- %s (%d file%s)" % (comp["path"], n, "s" if n != 1 else ""))
+    if graph["omitted"]:
+        lines.append("")
+        lines.append("Note: %d more components omitted (cap %d); pass a "
+                     "narrower path for the rest." % (graph["omitted"], cap))
+    lines.append("")
+    lines.append("Every node links to a real path in this tree; the diagram "
+                 "is compiled deterministically from the import graph — "
+                 "paste it into any Mermaid renderer unchanged.")
     return "\n".join(lines)
 
 
@@ -6074,6 +6151,7 @@ TOOL_FUNCS = {
     "remember": tool_remember,
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
+    "repo_diagram": tool_repo_diagram,
     "grep": tool_grep,
     "search_code": tool_search_code,
     "lsp": tool_lsp,
@@ -6114,7 +6192,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # built-in explore/plan roles are restricted to exactly this set, and
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
-    "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "grep",
+    "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "repo_diagram", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
 })

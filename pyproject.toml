@@ -28,4 +28,4 @@ Scanner = "https://github.com/loophalt/loophalt"
 hukix = "hukix:main"
 
 [tool.setuptools]
-py-modules = ["hukix"]
+py-modules = ["hukix", "hukix_diagram"]
