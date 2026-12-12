@@ -2203,31 +2203,79 @@ _DIGEST_URL_MAX_BYTES = 200 * 1024 * 1024
 
 
 def _digest_url_parts(url):
-    """(clone_url, branch, subdir) for a github.com or file:// URL."""
+    """(clone_url, branch, subdir, owner, repo) for a remote digest.
+
+    owner/repo are None for file:// URLs (the local fixture form).
+    Every segment is validated before anything is downloaded: a
+    subdir of ``../../etc`` must never digest outside the temp
+    clone, and a branch starting with ``-`` must never reach git
+    as an option.
+    """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme == "file":
         local = Path(urllib.parse.unquote(parsed.path))
         if not str(local).strip("/"):
             raise ToolError("file:// URL has no path")
-        return str(local), None, None
+        return str(local), None, None, None, None
     host = (parsed.netloc or "").lower()
     if (parsed.scheme not in ("https", "http")
             or host not in ("github.com", "www.github.com")):
         raise ToolError("only github.com URLs are supported, got %s" % url)
-    parts = [p for p in parsed.path.split("/") if p]
+    parts = [urllib.parse.unquote(p)
+             for p in parsed.path.split("/") if p]
     if len(parts) < 2:
         raise ToolError("expected https://github.com/owner/repo, got %s" % url)
     owner, repo = parts[0], parts[1]
     if repo.endswith(".git"):
         repo = repo[:-4]
+    for segment in (owner, repo):
+        if segment in (".", "..") or not re.fullmatch(
+                r"[A-Za-z0-9_.-]+", segment):
+            raise ToolError("invalid owner/repo in URL: %s" % url)
     branch = subdir = None
     if len(parts) >= 3:
         if parts[2] not in ("tree", "blob") or len(parts) < 4:
             raise ToolError("expected /tree/<branch>/<subdir> after the repo, "
                             "got %s" % url)
         branch = parts[3]
+        if branch.startswith("-") or ".." in branch or any(
+                ch.isspace() for ch in branch):
+            raise ToolError("invalid branch in URL: %s" % url)
+        if any(seg in (".", "..") for seg in parts[4:]):
+            raise ToolError("subdir escapes the repository: %s" % url)
         subdir = "/".join(parts[4:]) or None
-    return "https://github.com/%s/%s.git" % (owner, repo), branch, subdir
+    return ("https://github.com/%s/%s.git" % (owner, repo),
+            branch, subdir, owner, repo)
+
+
+def _digest_github_repo_size_kb(owner, repo):
+    """Repo size in KB from the GitHub API, or None when unknown.
+
+    Unauthenticated and token-free: the request goes to
+    api.github.com only and carries no credentials. A 404 means
+    the repo is missing or private, which is refused with a clear
+    message; any other failure (rate limit, offline) returns None
+    and the post-clone byte cap still applies.
+    """
+    request = urllib.request.Request(
+        "https://api.github.com/repos/%s/%s"
+        % (urllib.parse.quote(owner), urllib.parse.quote(repo)),
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "hukix-repo-digest"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ToolError(
+                "repository %s/%s not found or private; remote "
+                "digests only read public github.com repos"
+                % (owner, repo))
+        return None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    size = data.get("size") if isinstance(data, dict) else None
+    return size if isinstance(size, int) else None
 
 
 def _tree_bytes(root):
@@ -2243,7 +2291,15 @@ def _tree_bytes(root):
 
 def _digest_remote(ctx, url, pattern, max_chars):
     """Shallow-clone url to a temp dir and digest it with the local path."""
-    clone_url, branch, subdir = _digest_url_parts(url)
+    clone_url, branch, subdir, owner, repo = _digest_url_parts(url)
+    if owner is not None:
+        _require_network(ctx, "repo_digest")
+        size_kb = _digest_github_repo_size_kb(owner, repo)
+        if size_kb is not None and size_kb * 1024 > _DIGEST_URL_MAX_BYTES:
+            raise ToolError(
+                "repository %s/%s is %d KB, over the %d byte cap for "
+                "remote digests; refused before download"
+                % (owner, repo, size_kb, _DIGEST_URL_MAX_BYTES))
     tmpdir = Path(tempfile.mkdtemp(prefix="hukix-digest-"))
     try:
         target = tmpdir / "repo"
@@ -2251,13 +2307,25 @@ def _digest_remote(ctx, url, pattern, max_chars):
         if branch:
             cmd += ["--branch", branch]
         cmd += [clone_url, str(target)]
+        env = _child_env(ctx)
+        env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=180)
+                                  timeout=180, env=env,
+                                  stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ToolError("clone failed: %s" % exc)
         if proc.returncode != 0:
-            lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if owner is not None and any(
+                    marker in detail for marker in (
+                        "Repository not found", "Authentication failed",
+                        "could not read Username", "not found")):
+                raise ToolError(
+                    "repository %s/%s not found or private; remote "
+                    "digests only read public github.com repos"
+                    % (owner, repo))
+            lines = detail.splitlines()
             raise ToolError("clone failed: %s"
                             % (lines[-1] if lines
                                else "git exited %d" % proc.returncode))
@@ -2266,6 +2334,8 @@ def _digest_remote(ctx, url, pattern, max_chars):
             raise ToolError("repository is %d bytes, over the %d byte cap for "
                             "remote digests" % (size, _DIGEST_URL_MAX_BYTES))
         base = target / subdir if subdir else target
+        if not _within_root(target.resolve(), base.resolve()):
+            raise ToolError("subdir escapes the repository: %s" % subdir)
         if not base.is_dir():
             raise ToolError("no such directory in the repository: %s" % subdir)
         # A fresh context rooted at the clone: the local digest then runs
