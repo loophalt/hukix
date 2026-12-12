@@ -1339,6 +1339,93 @@ class TestServeSite(unittest.TestCase):
         self.assertEqual(ctx.background_tasks, {})
 
 
+class TestSetupManual(unittest.TestCase):
+    """setup_manual derives a runbook from evidence files (#298)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, name, text):
+        (self.root / name).write_text(text, encoding="utf-8")
+
+    def test_registered_read_only(self):
+        self.assertIn("setup_manual", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("setup_manual", names)
+        self.assertIn("setup_manual", la.READ_ONLY_TOOLS)
+        self.assertNotIn("setup_manual", la.WRITE_TOOLS)
+
+    def test_node_repo_runbook(self):
+        self._write("package.json", json.dumps({
+            "name": "demo", "license": "MIT",
+            "engines": {"node": ">=20"},
+            "scripts": {"dev": "vite", "test": "vitest"},
+            "dependencies": {"pg": "^8.0.0"}}))
+        self._write("package-lock.json", "{}")
+        self._write(".env.example",
+                    "DATABASE_URL=postgres://u:secretpw@host/db\n"
+                    "API_KEY=sk-live-do-not-echo\n")
+        self._write("README.md",
+                    "# demo\n\n```bash\nnpm run dev\n```\n")
+        out = la.tool_setup_manual(self.ctx, os_name="macos")
+        self.assertIn("Licence: MIT", out)
+        self.assertIn("Node.js >=20 (from package.json engines)", out)
+        self.assertIn("Package manager: npm", out)
+        self.assertIn("PostgreSQL (dependency pg)", out)
+        self.assertIn("DATABASE_URL, API_KEY", out)
+        self.assertIn("brew install node@20", out)
+        self.assertIn("npm ci", out)
+        self.assertIn("cp .env.example .env", out)
+        self.assertIn("npm run dev", out)
+        self.assertNotIn("secretpw", out)
+        self.assertNotIn("sk-live-do-not-echo", out)
+
+    def test_python_repo_runbook_windows(self):
+        self._write("pyproject.toml",
+                    '[project]\nname = "demo"\n'
+                    'requires-python = ">=3.11"\n'
+                    'license = {text = "Apache-2.0"}\n'
+                    'dependencies = ["psycopg>=3"]\n')
+        self._write("requirements.txt", "psycopg>=3\n")
+        self._write(".env.example", "SECRET_KEY=do-not-echo-me\n")
+        self._write("docker-compose.yml",
+                    "services:\n  db:\n    image: postgres:16\n"
+                    "  cache:\n    image: redis:7\n")
+        out = la.tool_setup_manual(self.ctx, os_name="windows")
+        self.assertIn("Licence: Apache-2.0", out)
+        self.assertIn("Python >=3.11 (from pyproject.toml)", out)
+        self.assertIn("postgres (docker-compose image postgres:16)", out)
+        self.assertIn("redis (docker-compose image redis:7)", out)
+        self.assertIn("winget install Python.Python.3", out)
+        self.assertIn("docker compose up -d", out)
+        self.assertIn("copy .env.example .env", out)
+        self.assertIn("pip install -r requirements.txt", out)
+        self.assertIn("SECRET_KEY", out)
+        self.assertNotIn("do-not-echo-me", out)
+
+    def test_empty_dir_invents_nothing(self):
+        out = la.tool_setup_manual(self.ctx, os_name="linux")
+        self.assertIn("Evidence read: none", out)
+        self.assertIn("Licence: unknown", out)
+        self.assertIn("unknown — no manifest declares a runtime", out)
+        self.assertIn("none derived", out)
+        for invented in ("npm", "pip install", "brew", "winget",
+                         "apt", "cargo"):
+            self.assertNotIn(invented, out)
+
+    def test_refuses_missing_directory_and_escapes(self):
+        out = la.run_tool(self.ctx, "setup_manual", {"path": "nope"})
+        self.assertIn("needs a directory", out)
+        out = la.run_tool(self.ctx, "setup_manual", {"path": ".."})
+        self.assertIn("escapes the project root", out)
+
+
 class TestReadManyFiles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
