@@ -7029,6 +7029,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("document-to-markdown", skills)
         self.assertIn("image-optimize", skills)
         self.assertIn("mobile-first", skills)
+        self.assertIn("human-writing", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7045,7 +7046,8 @@ class TestSkills(unittest.TestCase):
                      "backup-site", "tdd-workflow", "link-check",
                      "document-to-markdown",
                      "postgres-patterns", "mobile-first",
-                     "speed-audit", "image-optimize"):
+                     "speed-audit", "image-optimize",
+                     "human-writing"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7291,6 +7293,22 @@ class TestSkills(unittest.TestCase):
                        'When NOT to use'):
             self.assertIn(needle, image_optimize_body, needle)
         self.assertLessEqual(len(image_optimize_body), 16000)
+
+        # human-writing (fixes #501): prose that sounds like a
+        # person who knows the subject — concrete nouns and
+        # numbers over adjectives, varied sentence length, filler
+        # and hype cut, voice sample matched, unsourced claims
+        # flagged rather than smoothed over, and a before/after
+        # pair whose 'after' invents no claim.
+        hw_body = skills["human-writing"]["body"]
+        for needle in ("concrete nouns and numbers", "adjectives",
+                       "Vary sentence length", "filler openers",
+                       "hype", "voice sample", "no source",
+                       "flagged", "Before:", "After:",
+                       "no invented", "Worked example",
+                       "Proof check", "When NOT to use"):
+            self.assertIn(needle, hw_body, needle)
+        self.assertLessEqual(len(hw_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name

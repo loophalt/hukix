@@ -178,6 +178,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   without zooming, and the nav plus primary CTA walked end to end
   on the small viewport before widening step by step.
 
+- `human-writing` — write or edit prose that sounds like a person
+  who knows the subject: concrete nouns and numbers over
+  adjectives, varied sentence length, filler openers and hype
+  cut, a provided voice sample matched, and any claim with no
+  source flagged instead of smoothed over.
+
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
 
