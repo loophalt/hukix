@@ -135,6 +135,13 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   green, with honest limits (spikes, throwaway scripts). Adapted
   for Hukix from the ECC `tdd-workflow` skill (affaan-m/ECC),
   rewritten from scratch.
+- `postgres-patterns` — design or review a Postgres schema,
+  query, index or transaction: EXPLAIN before indexing,
+  constraints in the schema, one transaction per multi-write
+  flow, bounded connection pooling, and N+1 killed with joins
+  or LATERAL. Adapted for Hukix from the ECC
+  `postgres-patterns` skill (affaan-m/ECC), rewritten from
+  scratch.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).

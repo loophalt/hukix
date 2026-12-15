@@ -7023,6 +7023,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("typescript-patterns", skills)
         self.assertIn("backup-site", skills)
         self.assertIn("tdd-workflow", skills)
+        self.assertIn("postgres-patterns", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7035,7 +7036,7 @@ class TestSkills(unittest.TestCase):
                      "mermaid-diagrams",
                      "research-writing", "redirect-map",
                      "voice-clone", "email-delivery", "typescript-patterns",
-                     "backup-site", "tdd-workflow", "link-check"):
+                     "backup-site", "tdd-workflow", "link-check", "postgres-patterns"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7236,6 +7237,17 @@ class TestSkills(unittest.TestCase):
                        "loophalt_scan"):
             self.assertIn(needle, sr_body, needle)
         self.assertLessEqual(len(sr_body), 16000)
+        postgres_patterns_body = skills["postgres-patterns"]["body"]
+        self.assertIn('ECC', postgres_patterns_body)
+        self.assertIn('EXPLAIN', postgres_patterns_body)
+        self.assertIn('constraints in the schema', postgres_patterns_body)
+        self.assertIn('transaction', postgres_patterns_body)
+        self.assertIn('pool', postgres_patterns_body)
+        self.assertIn('N+1', postgres_patterns_body)
+        self.assertIn('LATERAL', postgres_patterns_body)
+        self.assertIn('When NOT to use', postgres_patterns_body)
+        self.assertIn('loophalt_scan', postgres_patterns_body)
+        self.assertLessEqual(len(postgres_patterns_body), 16000)
 
     def test_shipped_api_connector_builder_is_hukix_native(self):
         # Adapted from ECC (fixes #406): the shipped skill must name
