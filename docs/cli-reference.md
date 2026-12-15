@@ -339,6 +339,7 @@ rather than failing the session; `hukix config validate` reports
 its errors, and `hukix doctor` fails its Config check on them.
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
 | `pricing` | object mapping `"provider/model"` or `"provider"` to `{input, output, cached_input}` USD rates per 1M tokens | built-in price table | Override the per-model prices used for cost estimates (see Cost estimates below). Rates are non-negative numbers; `cached_input` is optional and defaults to the `input` rate. |
+| `project_stack` | `false` or object | auto-detected | Existing-project detection: the stack is identified from marker files (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`, framework configs, monorepo workspaces), shown once at startup (`Detected: Next.js 15 + Tailwind — using npm run build`), recorded in session state, and the agent extends the project with its real build/test commands instead of scaffolding a template. An object corrects the detection (`label`, `language`, `framework`, `package_manager`, `build_command`, `test_command`, `dev_command`, `lint_command`); `false` disables detection. |
 
 ## Environment variables
 
