@@ -178,6 +178,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   without zooming, and the nav plus primary CTA walked end to end
   on the small viewport before widening step by step.
 
+- `arena-review` — for a hard or shape-defining task, build
+  several independent candidates, judge them against criteria
+  fixed before generating, score with evidence not taste, and
+  graft the strongest parts into one final answer that names
+  what was taken from each candidate and what was rejected.
+
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
 
