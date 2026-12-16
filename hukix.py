@@ -39,6 +39,7 @@ Usage:
   hukix --output-format json "..."         # same as --json
   hukix --output-format stream-json "..."  # one-shot; NDJSON events as they happen
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
+  # Built-in skills registered: error-handling
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
   hukix diary [list|add|weekly]   # error diary: list it, record an error, or run the weekly review
 
