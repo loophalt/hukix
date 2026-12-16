@@ -234,6 +234,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   drop stale exploration, and checkpoint state before
   compaction. Adapted for Hukix from the ECC `context-budget`
   skill (affaan-m/ECC), rewritten from scratch.
+- `detail-core-skills` — batch 03 of skills-1000: 50 fundamental
+  everyday engineering skills (reading unfamiliar code, debugging,
+  git, APIs, data, reliability, docs, basic web UX), each with its
+  trigger, concrete steps and a verify/pitfall line, grounded in
+  Hukix surfaces (`search_code`, `loophalt_scan`, `changes/`
+  fragments).
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
