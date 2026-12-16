@@ -7004,6 +7004,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("api-connector-builder", skills)
         self.assertIn("agent-self-evaluation", skills)
         self.assertIn("detail-team-process", skills)
+        self.assertIn("detail-core-skills", skills)
         self.assertIn("browser-qa", skills)
         self.assertIn("error-pages", skills)
         self.assertIn("codebase-onboarding", skills)
@@ -7044,6 +7045,7 @@ class TestSkills(unittest.TestCase):
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
                      "agent-self-evaluation", "detail-team-process",
+                     "detail-core-skills",
                      "browser-qa", "error-pages", "security-review",
                      "codebase-onboarding", "deployment-patterns", "python-testing",
                      "python-patterns",
@@ -7112,6 +7114,13 @@ class TestSkills(unittest.TestCase):
         self.assertEqual(dtp_body.count("\n### "), 50)
         self.assertIn("loophalt_scan", dtp_body)
         self.assertLessEqual(len(dtp_body), 16000)
+        dcs_body = skills["detail-core-skills"]["body"]
+        self.assertIn("### 1. Reading unfamiliar code", dcs_body)
+        self.assertIn("### 50. File uploads basics", dcs_body)
+        self.assertEqual(dcs_body.count("\n### "), 50)
+        self.assertIn("Verify:", dcs_body)
+        self.assertIn("loophalt_scan", dcs_body)
+        self.assertLessEqual(len(dcs_body), 16000)
         bqa_body = skills["browser-qa"]["body"]
         self.assertIn("ECC", bqa_body)
         self.assertIn("serve_site", bqa_body)
