@@ -7029,6 +7029,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("email-delivery", skills)
         self.assertIn("route-guard", skills)
         self.assertIn("typescript-patterns", skills)
+        self.assertIn("react-patterns", skills)
         self.assertIn("backup-site", skills)
         self.assertIn("tdd-workflow", skills)
         self.assertIn("postgres-patterns", skills)
@@ -7053,7 +7054,7 @@ class TestSkills(unittest.TestCase):
                      "mermaid-diagrams",
                      "research-writing", "arena-review", "redirect-map",
                      "voice-clone", "email-delivery", "route-guard",
-                     "typescript-patterns",
+                     "typescript-patterns", "react-patterns",
                      "backup-site", "tdd-workflow", "link-check",
                      "document-to-markdown",
                      "postgres-patterns", "mobile-first",
@@ -7288,6 +7289,17 @@ class TestSkills(unittest.TestCase):
                        "never", "tsc --strict", "When NOT to use"):
             self.assertIn(needle, ts_body, needle)
         self.assertLessEqual(len(ts_body), 16000)
+        # react-patterns (fixes #513): adapted from ECC, rewritten
+        # for Hukix — composition over prop drilling, derive don't
+        # sync, stable keys, accessible buttons.
+        rp_body = skills["react-patterns"]["body"]
+        for needle in ("ECC", "composition", "prop drilling",
+                       "derive", "key", "accessible", "button",
+                       "aria-expanded", "Worked example",
+                       "Proof check", "When NOT to use",
+                       "loophalt_scan"):
+            self.assertIn(needle, rp_body, needle)
+        self.assertLessEqual(len(rp_body), 16000)
 
         # email-delivery (fixes #546): detailed web skill —
         email_delivery_body = skills["email-delivery"]["body"]

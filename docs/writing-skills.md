@@ -164,6 +164,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   switch checks. Adapted for Hukix from the ECC
   `typescript-patterns` skill (affaan-m/ECC), rewritten from
   scratch.
+- `react-patterns` — build or review React components in a
+  generated Next.js scaffold: composition over prop drilling,
+  state lifted only as far as needed, derive-don't-sync effect
+  discipline, keys that survive reordering, accessible buttons
+  over clickable divs. Adapted for Hukix from the ECC
+  `react-patterns` skill (affaan-m/ECC), rewritten from scratch.
 - `backup-site` — scheduled site backups with a tested restore:
   files and database together, copies off the same server,
   failures monitored, monthly test-restore into a scratch
