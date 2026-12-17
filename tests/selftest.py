@@ -5557,6 +5557,16 @@ class TestConfigHierarchy(unittest.TestCase):
         text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn(".hukix.local.json", text)
 
+    def test_gitignore_covers_scratch_and_secrets(self):
+        # Issue #659: stray prwatch worktree gitlinks were committed
+        # because .gitignore covered none of the scratch/secret/build
+        # paths that accumulate in a working clone.
+        lines = (REPO_ROOT / ".gitignore").read_text(
+            encoding="utf-8").splitlines()
+        for pattern in (".env", "node_modules/", "dist/", "*.vsix",
+                        "prwatch-*/", ".worktrees/", "worktrees/"):
+            self.assertIn(pattern, lines)
+
     def test_doctor_config_check_covers_user_layer(self):
         self._write("user", {"provider": "bogus"})
         ctx = la.Context(self.tmp, auto_yes=True,
