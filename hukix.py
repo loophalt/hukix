@@ -32816,7 +32816,7 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
     """--rewind flow (fixes #10): list checkpoints, restore both sides.
 
     Restoring writes the rewound state to a NEW session file
-    (fork-<id>-<timestamp>) and leaves the original session untouched,
+    (fork-<id>-<timestamp>-<random>) and leaves the original session untouched,
     so forking is: rewind, then continue with --resume <fork name>.
     File changes made after the checkpoint are undone on disk.
     Returns a process exit code.
@@ -32861,8 +32861,17 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
         return 2
     for note in result["undone"]:
         print_fn(note)
-    fork_name = "fork-%d-%s" % (
-        checkpoint_id, datetime.now().strftime("%Y%m%d%H%M%S"))
+    # Issue #637: a one-second-resolution name silently overwrote an
+    # earlier fork when rewinding twice in the same second. Add the
+    # same random suffix detached runs use (_new_run_id) and keep
+    # regenerating while the name is taken, so a fork never clobbers
+    # an existing session file.
+    while True:
+        fork_name = "fork-%d-%s-%s" % (
+            checkpoint_id, datetime.now().strftime("%Y%m%d%H%M%S"),
+            os.urandom(2).hex())
+        if not (_session_dir() / (fork_name + ".json")).exists():
+            break
     path = save_session(fork_name, messages, root=ctx.root,
                         checkpoints=ctx.conversation_checkpoints,
                         file_checkpoints=ctx.checkpoints,

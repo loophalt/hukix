@@ -19820,6 +19820,24 @@ class TestConversationCheckpoints(unittest.TestCase):
         # The original session file is untouched by the fork.
         self.assertEqual(len(la.load_session("last")), 2)
 
+    def test_run_rewind_twice_keeps_both_forks(self):
+        # Issue #637: two rewinds in the same second used to produce
+        # the same fork name, silently overwriting the first fork.
+        messages = [{"role": "user", "content": "hello"}]
+        checkpoint = self.ctx.snapshot_conversation(messages, "change a")
+        la.save_session("last", messages, root=self.root,
+                        checkpoints=self.ctx.conversation_checkpoints,
+                        file_checkpoints=self.ctx.checkpoints)
+        for _ in range(2):
+            ctx2 = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+            rc = la.run_rewind(ctx2, "last", str(checkpoint["id"]),
+                               print_fn=lambda s: None)
+            self.assertEqual(rc, 0)
+        forks = list((self.root / ".hukix" / "sessions").glob("fork-*.json"))
+        self.assertEqual(len(forks), 2)
+        self.assertEqual(len({f.name for f in forks}), 2)
+
     def test_repl_rewind_lists_and_restores(self):
         provider = ScriptedProvider([])
         provider.model = "mock-model"
