@@ -210,6 +210,12 @@ Complete examples ship in this repo, under `.hukix/skills/`:
   Hukix from the ECC `seo` skill (affaan-m/ECC), rewritten from
   scratch around `site_info`, `site_check`, `serve_site` +
   `browser_qa` and `loophalt_scan`.
+- `deep-research` — answer questions that need checked sources
+  rather than memory: plan sub-questions first, prefer primary
+  sources, cross-check load-bearing claims on two independent
+  sources, cite inline, and list what could not be verified.
+  Adapted for Hukix from the ECC `deep-research` skill
+  (affaan-m/ECC), rewritten from scratch.
 - `api-connector-builder` — add an API connector or provider by
   matching the host repo's existing integration pattern (adapted
   from ECC for Hukix's provider, MCP, tool and plugin surfaces).
