@@ -7045,6 +7045,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("seo", skills)
         self.assertIn("e2e-testing", skills)
         self.assertIn("prompt-optimizer", skills)
+        self.assertIn("deep-research", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "accessibility", "agent-security-hardening",
                      "self-teacher", "api-connector-builder",
@@ -7068,7 +7069,7 @@ class TestSkills(unittest.TestCase):
                      "graphic-design",
                      "docker-patterns", "motion-graphics", "cache-plan", "auth-flow",
                      "context-budget", "video-director", "seo",
-                     "prompt-optimizer"):
+                     "prompt-optimizer", "deep-research"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -7376,6 +7377,15 @@ class TestSkills(unittest.TestCase):
         for needle in ('hashed', 'immutable', 'freshness', 'private, no-store', 'invalidation trigger', 'Cache-Control', 'Worked example', 'Proof check', 'When NOT to use'):
             self.assertIn(needle, cache_plan_body, needle)
         self.assertLessEqual(len(cache_plan_body), 16000)
+        deep_research_body = skills["deep-research"]["body"]
+        self.assertIn('ECC', deep_research_body)
+        self.assertIn('primary sources', deep_research_body)
+        self.assertIn('sub-questions', deep_research_body)
+        self.assertIn('two sources', deep_research_body)
+        self.assertIn('Cite inline', deep_research_body)
+        self.assertIn('could not be verified', deep_research_body)
+        self.assertIn('When NOT to use', deep_research_body)
+        self.assertLessEqual(len(deep_research_body), 16000)
 
         # auth-flow (fixes #532): detailed web skill —
         auth_flow_body = skills["auth-flow"]["body"]
