@@ -2,3 +2,10 @@ __pycache__/
 *.pyc
 *.egg-info/
 .hukix.local.json
+.env
+node_modules/
+dist/
+*.vsix
+prwatch-*/
+.worktrees/
+worktrees/
