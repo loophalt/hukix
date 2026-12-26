@@ -41,9 +41,13 @@ every pull request.
   REPL commands, sessions, hooks. New behaviour goes here.
 - `tests/selftest.py` — the full test suite. New behaviour needs a test
   here, next to the tests for the area it touches.
-- `docs/` — user guides (`cli-reference.md` is the CLI contract,
-  `providers.md` the provider guide, `hooks.md` the hooks guide).
-- `examples/` — runnable hook recipes and skill examples.
+- `docs/` — user guides (`getting-started.md` the walkthrough,
+  `cli-reference.md` the CLI contract, `providers.md` the provider
+  guide, `agents.md`, `hooks.md`, `troubleshooting.md`,
+  `architecture.md` and `writing-skills.md`).
+- `examples/hooks/` — the runnable lifecycle-hook recipes
+  `docs/hooks.md` references; shipped skill examples live under
+  `.hukix/skills/`.
 - `vscode-extension/` — the VS Code extension.
 - `README.md` — the user-facing overview, including the Tools table.
 - `changes/` — one changelog fragment per PR (see `changes/README.md`);
