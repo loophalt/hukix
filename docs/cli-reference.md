@@ -64,7 +64,7 @@ interactive session.
 | `--help` | — | — | Print the argparse help text and exit 0. |
 | `--output-format` | `text`, `json` or `stream-json` | `text` | One-shot output format. `text` is the human-readable output (unchanged). `json` prints a single JSON result object at exit; `stream-json` prints NDJSON events as they happen (see Headless output formats). Non-text formats need a one-shot prompt — without one they are a usage error (exit 2). |
 | `--json` | — | off | Alias for `--output-format json`. Combining it with `--output-format text` or `--output-format stream-json` is a usage error (exit 2); `--json --output-format json` is fine. |
-| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `deepseek`, `cerebras`, `fireworks`, `iteracompute`, `aiapi-network`, `martllm`, `azure`, `bedrock`, `xai`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `HUKIX_PROVIDER`. |
+| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `deepseek`, `cerebras`, `fireworks`, `iteracompute`, `aiapi-network`, `martllm`, `leaplark`, `azure`, `bedrock`, `xai`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `HUKIX_PROVIDER`. |
 | `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `HUKIX_MODEL`. |
 | `--small-model` | model name | the main model | Cheap model for compaction summaries and sub-agent turns (see docs/providers.md). Overrides the `small_model` config key and `HUKIX_SMALL_MODEL`. |
 | `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `hukix config validate` and `hukix config show`. |
@@ -605,6 +605,7 @@ API keys are also listed per provider in docs/providers.md.
 | `ITERACOMPUTE_API_KEY` | — | API key for the `iteracompute` provider. |
 | `AIAPI_NETWORK_API_KEY` | — | API key for the `aiapi-network` provider. |
 | `MARTLLM_API_KEY` | — | API key for the `martllm` provider. |
+| `LEAPLARK_API_KEY` | — | API key for the `leaplark` provider. |
 | `XAI_API_KEY` | — | API key for the `xai` (Grok) provider. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` preset (no API key needed). |
 | `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
