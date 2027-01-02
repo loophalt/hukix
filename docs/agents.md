@@ -85,7 +85,8 @@ hukix> @reviewer review the auth module
 ```
 
 `/agents` lists the loaded definitions and their source
-(`built-in`, `project` or `user-level`). `/clear` re-loads definitions edited
+(`built-in`, `project`, `user-level`, or `plugin <name> (project|user-level)`
+for a plugin bundle's agents). `/clear` re-loads definitions edited
 mid-session, like skills.
 
 ## How tool restrictions are enforced
