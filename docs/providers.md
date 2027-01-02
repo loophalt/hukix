@@ -31,6 +31,7 @@ starting a session (see "Verify your setup" below).
 | `iteracompute` | `ITERACOMPUTE_API_KEY` | `deepseek/deepseek-v4.1-flash` | Model-dependent | Model-dependent |
 | `aiapi-network` | `AIAPI_NETWORK_API_KEY` | `deepseek-v4.1-flash` | Model-dependent | Model-dependent |
 | `martllm` | `MARTLLM_API_KEY` | `deepseek/deepseek-v4.1-flash` | Model-dependent | Model-dependent |
+| `leaplark` | `LEAPLARK_API_KEY` | `deepseek-v4.1-flash-1214` | Model-dependent | No (chat only) |
 | `azure` | `AZURE_OPENAI_API_KEY` (+ `AZURE_OPENAI_ENDPOINT`) | `gpt-4.1` (deployment name) | Yes (function calling) | Model-dependent |
 | `bedrock` | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` | `us.anthropic.claude-sonnet-4-5-20250929-v1:0` | Yes (Converse `toolUse`) | Yes |
 | `xai` | `XAI_API_KEY` | `grok-4.7` | Model-dependent | Model-dependent |
@@ -43,7 +44,7 @@ Two columns need a footnote:
 
 - **Tool calling.** Hukix always sends its tool definitions. The
   native Anthropic, OpenAI, Gemini and Bedrock providers speak each
-  API's own tool format; Moonshot, Groq, OpenRouter, Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, AI API (aiapi.network), MartLLM, xAI, Azure OpenAI, the local presets
+  API's own tool format; Moonshot, Groq, OpenRouter, Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, AI API (aiapi.network), MartLLM, LeapLark, xAI, Azure OpenAI, the local presets
   and generic
   OpenAI-compatible endpoints all go through the OpenAI function-calling
   format. Whether calls actually come back depends on the model you
@@ -56,7 +57,10 @@ Two columns need a footnote:
   Gemini and Bedrock receive the image natively; OpenAI-compatible
   endpoints and Moonshot, Groq, OpenRouter, Mistral, DeepSeek,
   Cerebras, Fireworks, IteraCompute, AI API (aiapi.network), MartLLM, xAI and Azure OpenAI depend on
-  the model you pick (choose one that advertises vision). The local presets report no
+  the model you pick (choose one that advertises vision). The
+  LeapLark preset is chat-only for now and reports no vision, so
+  `view_image` refuses there instead of sending an image. The
+  local presets report no
   vision: their default models are text-only, so `view_image` refuses
   with a clear error instead of sending an image the runtime would
   reject. Images over 5 MB, or with a long edge over 1568 px, are
@@ -82,7 +86,7 @@ works). With none of those set, Hukix auto-detects from whichever key
 is present, in this order: `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`,
 then `GEMINI_API_KEY` / `GOOGLE_API_KEY`. **Moonshot, Groq, OpenRouter,
 Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, AI API
-(aiapi.network), MartLLM, xAI, Azure
+(aiapi.network), MartLLM, LeapLark, xAI, Azure
 OpenAI, Bedrock and the local presets are never auto-detected** — setting only
 `GROQ_API_KEY` and running plain `hukix` still ends with "no provider
 available", so select those explicitly.
@@ -123,7 +127,7 @@ Inside the Muse environment, most providers can also fall back to
 a connected account when their env var is unset: OpenAI (plain `openai`
 only, no custom base URL), Gemini, Moonshot, Groq, OpenRouter,
 Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, AI API
-(aiapi.network) and MartLLM. Anthropic and the local presets have no such fallback, and
+(aiapi.network), MartLLM and LeapLark. Anthropic and the local presets have no such fallback, and
 neither does a generic OpenAI-compatible endpoint. Outside Muse,
 the env var (or no key, for a local preset) is the only route.
 
@@ -709,6 +713,56 @@ Troubleshooting:
 - **Model not found:** HTTP 404 — model ids are exact slugs
   (e.g. `deepseek/deepseek-v4.1-flash`); check the current
   `/v1/models` list and `HUKIX_MODEL` for leftovers.
+
+## LeapLark
+
+- **Get a key:** create one at https://leaplark.ai.
+- **Configure:**
+
+  ```bash
+export LEAPLARK_API_KEY=<redacted>
+  hukix --provider leaplark   # never auto-detected
+  ```
+
+- **Endpoint / default model:** the fixed origin
+  `https://api.leaplark.ai/v1` (OpenAI-compatible), default model
+  `deepseek-v4.1-flash-1214`. The preset is opt-in only: it is used
+  only when selected, only `LEAPLARK_API_KEY` is read for it (another
+  provider's key is never sent to this endpoint), a missing key fails
+  before any request, and `--offline` refuses it like every hosted
+  provider. Inside Muse, a connected LeapLark account is used when
+  `LEAPLARK_API_KEY` is unset. Pick another catalogue id with
+  `--model`.
+- **Cost estimates:** `/cost` prices the default model at the dated
+  peak rates from its LeapLark model page
+  (https://leaplark.ai/models/detail/?model=deepseek-v4.1-flash-1214),
+  checked 2027-01-02: input $0.1165, cached input $0.0023 and output
+  $0.4661 per 1M tokens in the Mon-Fri 09:00-12:00 and 14:00-18:00
+  Asia/Shanghai windows; the base rate outside those windows is about
+  half on every column. That is an estimate only — actual charges are
+  LeapLark's. To price at the base rates instead, override it in
+  `.hukix.json`:
+
+  ```json
+  {"pricing": {"leaplark/deepseek-v4.1-flash-1214":
+    {"input": 0.0583, "output": 0.2330, "cached_input": 0.0012}}}
+  ```
+
+- **Limitations:** chat only for now — no media support is claimed,
+  so `view_image` refuses on this preset. Live tool-calling support
+  and streaming usage on LeapLark still need verification; only
+  mocked requests have been checked.
+
+Troubleshooting:
+
+- **Auth:** `LEAPLARK_API_KEY is not set`, or HTTP 401 for a rejected
+  key. "No provider available" with the key set means auto-detection
+  did not pick LeapLark (it never does) — add `--provider leaplark`.
+- **Rate limit:** HTTP 429 is retried with backoff; a prepaid balance
+  running out surfaces as an auth/payment error — top up the account.
+- **Model not found:** HTTP 404 — model ids are exact catalogue ids
+  (e.g. `deepseek-v4.1-flash-1214`); check the current catalogue and
+  `HUKIX_MODEL` for leftovers.
 
 ## xAI (Grok)
 

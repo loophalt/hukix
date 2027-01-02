@@ -22221,7 +22221,8 @@ class OpenAIProvider:
 
         Keeps the endpoint, the preset name (moonshot, groq, openrouter,
         mistral, deepseek, cerebras, fireworks, iteracompute,
-        aiapi-network, martllm, or a local runtime) and the local context budget, so a
+        aiapi-network, martllm, leaplark, or a local runtime) and the local
+        context budget, so a
         cheap-model clone behaves exactly like the original except for
         the model id. The original provider is untouched.
         """
@@ -23072,7 +23073,7 @@ CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
                     "moonshot", "groq", "openrouter", "mistral", "deepseek",
                     "cerebras", "fireworks", "iteracompute",
-                    "aiapi-network", "martllm", "azure",
+                    "aiapi-network", "martllm", "leaplark", "azure",
                     "bedrock", "xai"}
 
 # Provider names that can be local when their base URL is loopback:
@@ -23167,6 +23168,7 @@ PROVIDER_DEFAULT_MODELS = {
     "iteracompute": "deepseek/deepseek-v4.1-flash",
     "aiapi-network": "deepseek-v4.1-flash",
     "martllm": "deepseek/deepseek-v4.1-flash",
+    "leaplark": "deepseek-v4.1-flash-1214",
     "xai": "grok-4.7",
 }
 
@@ -23641,6 +23643,28 @@ def _make_provider(provider_name=None, model=None, offline=False):
             or PROVIDER_DEFAULT_MODELS["martllm"],
                               "https://api.martllm.com/v1")
         prov.name = "martllm"
+        return prov
+    if provider_name == "leaplark":
+        # LeapLark (leaplark.ai) — a hosted multi-model gateway with
+        # an OpenAI-compatible API on its own host (issue #848).
+        # Opt-in only: never auto-detected, the origin is fixed, and
+        # only its own LEAPLARK_API_KEY (or a connected LeapLark
+        # account) is used — another provider's key is never sent
+        # to this endpoint, and a missing key fails before any
+        # request. Chat only for now: no media support is claimed,
+        # so view_image refuses instead of sending an image this
+        # preset has not verified.
+        key = os.environ.get("LEAPLARK_API_KEY")
+        if not key:
+            key = _connector_key("custom.leaplark")
+        if not key:
+            raise ToolError("LEAPLARK_API_KEY is not set")
+        prov = OpenAIProvider(
+            key, model or _model_env()
+            or PROVIDER_DEFAULT_MODELS["leaplark"],
+                              "https://api.leaplark.ai/v1")
+        prov.name = "leaplark"
+        prov.supports_vision = False
         return prov
     if provider_name == "xai":
         # xAI (Grok) — an OpenAI-compatible API on its own host.
@@ -30074,6 +30098,18 @@ DEFAULT_PRICES = {
             "input": 0.017743, "output": 0.063086,
             "cached_input": 0.000273},
     },
+    "leaplark": {
+        # LeapLark model page (leaplark.ai/models/detail/?model=
+        # deepseek-v4.1-flash-1214), checked 2027-01-02: the peak
+        # rates for the Mon-Fri 09:00-12:00 and 14:00-18:00
+        # Asia/Shanghai windows; the base rate outside those
+        # windows is about half on every column. An estimate only
+        # — actual charges stay LeapLark's, and a .hukix.json
+        # "pricing" override (e.g. the base rates) wins.
+        "deepseek-v4.1-flash-1214": {
+            "input": 0.1165, "output": 0.4661,
+            "cached_input": 0.0023},
+    },
     "ollama": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
     "lmstudio": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
     "llamacpp": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
@@ -33184,6 +33220,7 @@ PROVIDER_KEY_ENVS = {
     "iteracompute": ("ITERACOMPUTE_API_KEY",),
     "aiapi-network": ("AIAPI_NETWORK_API_KEY",),
     "martllm": ("MARTLLM_API_KEY",),
+    "leaplark": ("LEAPLARK_API_KEY",),
     "azure": ("AZURE_OPENAI_API_KEY",),
     "bedrock": ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
     "xai": ("XAI_API_KEY",),

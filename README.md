@@ -101,7 +101,7 @@ Pin it per project with `"offline": true` in `.hukix.json`. The
 session banner shows `OFFLINE` while it is on.
 
 Anthropic and OpenAI are only two of the providers — Gemini,
-Moonshot (Kimi), Groq, OpenRouter, Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, AI API (aiapi.network), MartLLM, xAI (Grok), Azure OpenAI and AWS Bedrock are built in too, plus
+Moonshot (Kimi), Groq, OpenRouter, Mistral, DeepSeek, Cerebras, Fireworks, IteraCompute, AI API (aiapi.network), MartLLM, LeapLark, xAI (Grok), Azure OpenAI and AWS Bedrock are built in too, plus
 the four local presets above and any OpenAI-compatible endpoint via
 `OPENAI_BASE_URL`. The full
 per-provider setup guides — where to get a key, which env vars each

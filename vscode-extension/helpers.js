@@ -76,6 +76,7 @@ const PROVIDERS = [
   "iteracompute",
   "aiapi-network",
   "martllm",
+  "leaplark",
   "azure",
   "bedrock",
   "xai",
