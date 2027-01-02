@@ -237,6 +237,7 @@ session itself.
 | `/clear` | Forget the conversation (memory file and skills re-applied). |
 | `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
+| `/dry-run` | Toggle dry-run mode (preview plan and diffs, write nothing). |
 | `/undo` | Revert the last file change. |
 | `/undo-task` | Revert every file change from the last task in one command (creations removed, edits/deletes restored, moves moved back). The conversation is kept, unlike `/rewind`; repeat to step back one more task. |
 | `/checkpoint [label]` | Mark the current file state before risky edits, optionally named. Prints the checkpoint id and the `/restore` command that reverts to it. |
