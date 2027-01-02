@@ -370,7 +370,8 @@ load first; a project skill with the same effective name (frontmatter
 `name`, or the folder/file name when absent) replaces the user-level
 skill completely. Other user-level skills remain available. A missing
 user directory is fine and is not created by loading skills.
-`/skills` shows each loaded skill's source as `project` or `user-level`.
+`/skills` shows each loaded skill's source as `project`, `user-level`, or
+`plugin <name> (project|user-level)` for a plugin bundle's skills.
 
 The file starts with a frontmatter block — simple `key: value` lines
 between `---` lines. Only two keys are read (there is no YAML
