@@ -16480,6 +16480,52 @@ class TestMartLLMProvider(unittest.TestCase):
         self.assertEqual(prov2.model, "z-ai/glm-5.3-flash")
 
 
+class TestLeapLarkProvider(unittest.TestCase):
+    # Issue #848: opt-in LeapLark preset, never auto-detected, its
+    # own key only, chat only.
+    def test_make_provider_leaplark(self):
+        saved = dict(os.environ)
+        try:
+            for var in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                        "GOOGLE_API_KEY", "HUKIX_PROVIDER",
+                        "LOOPHALT_AGENT_PROVIDER", "HUKIX_MODEL",
+                        "LEAPLARK_API_KEY"):
+                os.environ.pop(var, None)
+            # Another provider's key is never used for LeapLark: a
+            # missing dedicated key fails before any request.
+            os.environ["OPENAI_API_KEY"] = "other-provider-key"
+            with patch.object(la, "_connector_key", return_value=None):
+                with self.assertRaises(la.ToolError) as caught:
+                    la.make_provider("leaplark")
+            self.assertIn("LEAPLARK_API_KEY is not set",
+                          str(caught.exception))
+            os.environ["LEAPLARK_API_KEY"] = "k"
+            # Offline mode refuses the hosted preset outright.
+            with self.assertRaises(la.ToolError) as caught:
+                la.make_provider("leaplark", offline=True)
+            self.assertIn("--offline", str(caught.exception))
+            # The key alone never auto-detects the preset.
+            os.environ.pop("OPENAI_API_KEY", None)
+            with self.assertRaises(la.ToolError) as caught:
+                la.make_provider()
+            self.assertIn("no provider available", str(caught.exception))
+            prov = la.make_provider("leaplark")
+            # --model overrides the default model id.
+            prov2 = la.make_provider(
+                "leaplark", model="deepseek-v4.1-flash-1017")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://api.leaplark.ai/v1")
+        self.assertEqual(prov.model, "deepseek-v4.1-flash-1214")
+        self.assertEqual(prov.name, "leaplark")
+        self.assertEqual(prov.api_key, "k")
+        # Chat only: no media support is claimed.
+        self.assertFalse(prov.supports_vision)
+        self.assertEqual(prov2.model, "deepseek-v4.1-flash-1017")
+
+
 class TestXaiProvider(unittest.TestCase):
     def test_make_provider_xai(self):
         saved = dict(os.environ)
@@ -16741,6 +16787,8 @@ class TestProviderGuides(unittest.TestCase):
         "aiapi-network": ("AIAPI_NETWORK_API_KEY",
                           "deepseek-v4.1-flash"),
         "martllm": ("MARTLLM_API_KEY", "deepseek/deepseek-v4.1-flash"),
+        "leaplark": ("LEAPLARK_API_KEY",
+                     "deepseek-v4.1-flash-1214"),
         "xai": ("XAI_API_KEY", "grok-4.7"),
         "ollama": (None, "qwen2.5-coder"),
         "lmstudio": (None, "local-model"),
@@ -27520,6 +27568,10 @@ class TestCostAccounting(unittest.TestCase):
             # cached $0.000273 (/v1/models paid 7-day averages)
             ("martllm", "deepseek/deepseek-v4.1-flash",
              0.5 * 0.017743 + 0.5 * 0.000273 + 0.063086),
+            # leaplark deepseek-v4.1-flash-1214 peak $0.1165/$0.4661,
+            # cached $0.0023 (model page, checked 2027-01-02)
+            ("leaplark", "deepseek-v4.1-flash-1214",
+             0.5 * 0.1165 + 0.5 * 0.0023 + 0.4661),
         ]
         for provider, model, expected in cases:
             with self.subTest(provider=provider):
