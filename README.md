@@ -211,7 +211,8 @@ available across projects, use `~/.hukix/skills/` and
 `~/.hukix/commands/*.md`. Both skill layouts work in either location;
 project entries override user-level entries of the same name (the
 frontmatter `name` for skills, the filename stem for commands).
-`/skills` and `/help` label each entry as `project` or `user-level`.
+`/skills` and `/help` label each entry as `project`, `user-level`, or
+`plugin <name> (project|user-level)` for plugin entries.
 A whole repository of skills and commands can be installed as a pack with `hukix skills install <git-url>` (into `~/.hukix/skills/`, or the project's `.hukix/skills/` with `--project`); `hukix skills list` shows each pack's source URL, and `update` / `remove` manage it by name. To write your
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
